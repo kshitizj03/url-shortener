@@ -3,18 +3,29 @@
 // every access is guarded and the app still works without it.
 const KEY = 'myLinks'
 
-export function loadLinks() {
+export function loadLinks(fallback = []) {
   try {
-    return JSON.parse(localStorage.getItem(KEY)) ?? []
+    return JSON.parse(localStorage.getItem(KEY)) ?? fallback
   } catch {
-    return []
+    return fallback
   }
 }
 
-export function saveLinks(links) {
+function saveLinks(links) {
   try {
     localStorage.setItem(KEY, JSON.stringify(links))
   } catch {
     // ignore: the token is still shown once in the result card
   }
+}
+
+/**
+ * Applies `change` to the stored list, not to this tab's copy: another tab may have saved links
+ * since, and overwriting them would lose their manage tokens for good. `current` (this tab's
+ * copy) is only used when storage is unavailable.
+ */
+export function updateLinks(change, current) {
+  const next = change(loadLinks(current))
+  saveLinks(next)
+  return next
 }
