@@ -40,6 +40,9 @@ GET /aB3xY9z │ Cache API (5 min) ──miss──► D1 replica ► 302 redire
 - **Rate limit:** 20 create attempts per IP per hour (IPv6 counted per /64, `CREATE_LIMIT_PER_HOUR`).
   Attempts are counted, not links, so flagged URLs, taken slugs and deleted links all use budget.
 
+[docs/DESIGN.md](docs/DESIGN.md) covers the trade-offs, measured redirect times, capacity, and what
+breaks first at 100 times the traffic.
+
 ## ID design
 
 Each link has two IDs. The internal one is SQLite's integer primary key, and it's never exposed.
