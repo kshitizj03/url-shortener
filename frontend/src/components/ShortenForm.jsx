@@ -25,14 +25,14 @@ function ShortenForm({ onSubmit, loading, error }) {
         <label htmlFor="url" className="block text-sm font-medium text-gray-700 mb-1">
           Enter your long URL
         </label>
-        <div className="flex gap-2">
+        <div className="flex flex-col gap-2 sm:flex-row">
           <input
             type="url"
             id="url"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             placeholder="https://example.com/very/long/path/to/shorten"
-            className={`flex-1 ${inputClass}`}
+            className={`min-w-0 sm:flex-1 ${inputClass}`}
             required
             disabled={loading}
           />
