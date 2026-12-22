@@ -81,15 +81,30 @@ Each visit, from a person or a bot, writes 2 rows: the click and its index entry
 - The daily Safe Browsing check also writes 2 rows per link. It covers up to 12,000 links a day, which would
   use 24,000 of the 100,000 rows and leave room for 38,000 visits.
 - Deleting a link writes 1 row per click it ever had (measured).
-- Opening a link's stats reads about 2 rows per click in the last 30 days (measured), so a link with 10,000
-  recent clicks can be opened about 250 times a day. One query does all the counting. Six separate ones read
-  11 rows per click.
+- Opening a link's stats reads about 3 rows per click in the last 30 days (measured), so a link with 10,000
+  recent clicks can be opened about 160 times a day in total. One query does all the counting, plus a quick
+  count first to charge the [limit](#abuse). Six separate queries read 11 rows per click.
 - Old clicks are never deleted, although stats only show the last 30 days. Clean-up is the first thing to add
   if the database starts to fill.
-- **Abuse:** creating links is limited per person, but visits and stats are not. About 1,600 visits to one link
-  and 1,600 stats requests would read 5 million rows, the whole daily allowance, and the site would stop until
-  the next day. The fix is the same as for storage below: daily totals per link, so stats read a few rows
-  however many clicks there are, plus a limit on requests per person.
+
+## Abuse
+
+Everything shares one free daily allowance, so no single person may use it up. "Person" means one IP address
+(one /64 for IPv6), stored only as a salted hash.
+
+| | Limit per person | Most they can use in a day |
+|---|---|---|
+| Creating links | 20 tries an hour, exact | 480 links |
+| Counted visits | 20 a minute in each data center, approximate | 57,600 of the 100,000 rows written |
+| Stats | 500,000 rows read, then 100,000 an hour, exact | about 3 million of the 5 million rows read |
+
+- **Visits past the limit still redirect.** They are only left out of the stats. The limiter is Cloudflare's own,
+  because counting visits in the database would cost the writes it is meant to save.
+- **Stats are limited by rows, not requests.** One view of a busy link costs as much as thousands of views of a
+  quiet one. A link with 10,000 recent clicks can be opened 17 times in a row, then about 3 times an hour.
+- **Refusing is cheap:** at most 5 rows read (tested).
+- **What this doesn't stop:** many IP addresses at once, or plain request floods (100,000 requests a day). That
+  needs Cloudflare's firewall rules or the paid plan.
 
 ## At 100 times that
 

@@ -23,7 +23,7 @@ on the front. Vitest and GitHub Actions to test and deploy.
 - **Needs no account.** Creating a link returns a secret token that opens its stats and can delete it.
   The web app keeps the token in your browser, under My Links.
 - **Stores no IP addresses.** The country comes from Cloudflare. Rate limiting uses a salted hash, deleted
-  within two hours.
+  within two hours (about a day for someone who reads very large stats many times).
 
 ## How a redirect works
 
@@ -61,14 +61,17 @@ traffic the free plan can take, and what breaks first at 100 times that.
 - **Tokens:** 256 random bits. Only a SHA-256 hash is stored, and it is compared in constant time.
 - **Rate limit:** 20 tries per IP per hour (per /64 for IPv6), even if they arrive at the same moment.
   Taken slugs and unsafe URLs count too, and deleting links doesn't win any back.
+- **Visits and stats are limited too,** so one person can't use up the free plan's daily allowance. Visits past
+  20 a minute still redirect but aren't counted. Stats are limited by how much each view reads
+  ([details](docs/DESIGN.md#abuse)).
 - **Deleted slugs stay retired,** so nobody can take over a link that is already shared.
 - **Lookalike slugs:** two links can't differ only by upper and lower case, so nobody can claim `MY-LAUNCH`
   next to your `my-launch`.
 - **Headers and input:** CSP that allows only our own scripts, HSTS, no framing, an 8 KB request limit, and parameterized SQL only.
 
 Known limits: a deleted or blocked link can keep redirecting for about 5 minutes where it is still
-cached. Visits and stats requests have no limit per person, so one client could use up the free plan's daily
-allowance ([details](docs/DESIGN.md#capacity)). Tokens sit in the browser's `localStorage`, so clearing site
+cached. People who share an IP address (an office, a campus) share its limits, so a burst of visits from
+there is undercounted. Tokens sit in the browser's `localStorage`, so clearing site
 data loses them.
 
 To report abuse, open an issue.
