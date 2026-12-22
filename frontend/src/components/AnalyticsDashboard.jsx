@@ -42,11 +42,13 @@ function AnalyticsDashboard({ links, onDelete }) {
     setLoading(true)
     setError(null)
     setStats(null)
-    api(`/api/links/${link.slug}`, { token: link.manageToken })
-      .then((data) => !cancelled && setStats(data))
+    const load = () => api(`/api/links/${link.slug}`, { token: link.manageToken })
+      .then((data) => { if (!cancelled) { setStats(data); setError(null) } })
       .catch((err) => !cancelled && setError(err.message))
-      .finally(() => !cancelled && setLoading(false))
-    return () => { cancelled = true }
+    load().finally(() => !cancelled && setLoading(false))
+    // Opening a short link leaves this tab: refresh on return, so the new click shows up.
+    window.addEventListener('focus', load)
+    return () => { cancelled = true; window.removeEventListener('focus', load) }
   }, [link])
 
   const handleDelete = async () => {

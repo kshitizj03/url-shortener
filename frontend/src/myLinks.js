@@ -15,7 +15,7 @@ function saveLinks(links) {
   try {
     localStorage.setItem(KEY, JSON.stringify(links))
   } catch {
-    // ignore: the token is still shown once in the result card
+    // ignore: this tab still has the links, so stats and delete work until it is closed
   }
 }
 

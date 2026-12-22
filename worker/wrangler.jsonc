@@ -15,7 +15,7 @@
     }
   ],
   "vars": {
-    // Max links one IP can create per hour.
+    // Create attempts allowed per IP per hour, successful or not.
     "CREATE_LIMIT_PER_HOUR": "20"
   },
   // Hourly: delete old rate-limit rows (pruneAttempts) and screen links again that were last
