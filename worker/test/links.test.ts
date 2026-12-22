@@ -246,6 +246,15 @@ describe('redirect', () => {
     expect(n).toBe(0);
   });
 
+  it('declines prefetches, so only a real visit is redirected and counted', async () => {
+    const link = await createOk();
+    const res = await call(`/${link.slug}`, { headers: { 'User-Agent': CHROME, 'Sec-Purpose': 'prefetch;prerender' } });
+    expect(res.status).toBe(503);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
+    const n = await env.DB.prepare('SELECT COUNT(*) AS n FROM clicks JOIN links ON links.id = link_id WHERE slug = ?').bind(link.slug).first('n');
+    expect(n).toBe(0);
+  });
+
   it('serves a second hit from cache without touching the links table', async () => {
     const link = await createOk();
     await call(`/${link.slug}`);
@@ -389,5 +398,15 @@ describe('lib', () => {
     expect(parseUserAgent(CHROME).browser).toBe('Chrome');
     expect(parseUserAgent(IPHONE_SAFARI)).toEqual({ isBot: false, device: 'mobile', browser: 'Safari' });
     expect(parseUserAgent(undefined).isBot).toBe(true);
+  });
+
+  it.each(['axios/1.7.2', 'node', 'okhttp/4.12.0', 'Java/21.0.1', 'Iframely/1.3.1', 'curl/8.9.1', 'python-requests/2.32', 'Go-http-client/2.0'])(
+    'parseUserAgent treats the non-browser client %s as a bot', (ua) => {
+      expect(parseUserAgent(ua).isBot).toBe(true);
+    },
+  );
+
+  it('parseUserAgent counts Opera Mini, the one browser whose UA does not start with Mozilla', () => {
+    expect(parseUserAgent('Opera/9.80 (Android; Opera Mini/36.2/191.249; U; en) Presto/2.12.423 Version/12.16')).toMatchObject({ isBot: false, browser: 'Opera' });
   });
 });

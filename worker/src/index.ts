@@ -204,6 +204,10 @@ app.delete(`/api/links/:slug{${SLUG}}`, async (c) => {
 });
 
 app.get(`/:slug{${SLUG}}`, async (c) => {
+  // Browsers may fetch a link before anyone clicks it. Redirecting would count a visit that never
+  // happened, and hide the real one if they reuse the answer. A non-2xx makes them ask again on click.
+  if (c.req.header('Sec-Purpose')?.startsWith('prefetch')) return c.body(null, 503, { 'Cache-Control': 'no-store' });
+
   const slug = c.req.param('slug');
   const key = cacheKey(c, slug);
   let link = await (await caches.default.match(key))?.json<Cached>();
