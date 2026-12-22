@@ -4,12 +4,12 @@ import { secureHeaders } from 'hono/secure-headers';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import {
-  RESERVED, htmlPage, isFlagged, lastDays, parseUserAgent, randomSlug, randomToken, rateLimitKey,
-  referrerHost, secureEqual, sha256, targetProblem,
+  RESERVED, htmlPage, lastDays, parseUserAgent, randomSlug, randomToken, rateLimitKey,
+  referrerHost, secureEqual, sha256, targetProblem, unsafeUrls,
 } from './lib';
 
-type Link = { id: number; slug: string; url: string; token_hash: string; created_at: number; expires_at: number | null };
-type Cached = Pick<Link, 'id' | 'url' | 'expires_at'>;
+type Link = { id: number; slug: string; url: string; token_hash: string; created_at: number; expires_at: number | null; blocked: number };
+type Cached = Pick<Link, 'id' | 'url' | 'expires_at' | 'blocked'>;
 type Ctx = Context<{ Bindings: Env }>;
 
 const HOUR = 3_600_000;
@@ -115,7 +115,7 @@ app.post('/api/links', zValidator('json', createBody, (result, c) => {
     }
     let flagged: boolean;
     try {
-      flagged = await isFlagged(url, c.env.SAFE_BROWSING_KEY);
+      flagged = (await unsafeUrls([url], c.env.SAFE_BROWSING_KEY)).length > 0;
     } catch (err) {
       console.error('safe browsing lookup failed', { err: String(err) });
       return c.json({ error: 'Could not check this URL for safety right now, please retry' }, 503);
@@ -126,8 +126,8 @@ app.post('/api/links', zValidator('json', createBody, (result, c) => {
   const token = randomToken();
   const tokenHash = await sha256(token);
   const insert = c.env.DB.prepare(
-    `INSERT INTO links (slug, url, token_hash, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, // either the exact slug or a case variant exists
+    `INSERT INTO links (slug, url, token_hash, created_at, expires_at, checked_at)
+     VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, // either the exact slug or a case variant exists
   );
 
   // Random slugs: 3 tries at 7 chars, then 8. The case-insensitive unique index leaves 36^7
@@ -136,7 +136,7 @@ app.post('/api/links', zValidator('json', createBody, (result, c) => {
   const candidates = customSlug ? [customSlug] : [7, 7, 7, 8, 8].map((n) => randomSlug(n));
   let slug: string | null = null;
   for (const candidate of candidates) {
-    const { meta } = await insert.bind(candidate, url, tokenHash, now, expires).run();
+    const { meta } = await insert.bind(candidate, url, tokenHash, now, expires, now).run();
     if (meta.changes === 1) { slug = candidate; break; }
   }
   if (!slug) {
@@ -184,6 +184,7 @@ app.get(`/api/links/:slug{${SLUG}}`, async (c) => {
     url: link.url,
     createdAt: new Date(link.created_at).toISOString(),
     expiresAt: link.expires_at ? new Date(link.expires_at).toISOString() : null,
+    blocked: link.blocked === 1,
     days: STATS_DAYS, // every number below covers this window
     clicks: totals!.results[0].clicks,
     botClicks: totals!.results[0].bots,
@@ -214,16 +215,18 @@ app.get(`/:slug{${SLUG}}`, async (c) => {
 
   if (!link) {
     // Nearest read replica first. Replicas lag, so a link created moments ago may be missing there:
-    // only the primary (a plain DB query) can say a link does not exist.
+    // only the primary (a plain DB query) can say a link does not exist. It also covers a failed
+    // replica read, e.g. one that has not received a migration yet.
     const find = (db: D1Database | D1DatabaseSession) =>
-      db.prepare('SELECT id, url, expires_at FROM links WHERE slug = ?').bind(slug).first<Cached>();
-    link = await find(c.env.DB.withSession('first-unconstrained')) ?? await find(c.env.DB) ?? undefined;
+      db.prepare('SELECT id, url, expires_at, blocked FROM links WHERE slug = ?').bind(slug).first<Cached>();
+    link = await find(c.env.DB.withSession('first-unconstrained')).catch(() => null) ?? await find(c.env.DB) ?? undefined;
     if (!link) return htmlPage(404, 'Link not found', 'This short link does not exist or was deleted.');
     const ttl = Math.min(CACHE_SECONDS, link.expires_at ? Math.floor((link.expires_at - Date.now()) / 1000) : CACHE_SECONDS);
     if (ttl > 0) c.executionCtx.waitUntil(caches.default.put(key, Response.json(link, { headers: { 'Cache-Control': `max-age=${ttl}` } })));
   }
 
   if (link.expires_at && link.expires_at <= Date.now()) return htmlPage(410, 'Link expired', 'This short link has expired.');
+  if (link.blocked) return htmlPage(403, 'Link blocked', 'Google Safe Browsing lists this destination as possibly unsafe, so this link is turned off.');
 
   // Recorded after the response is sent, so analytics never slows the redirect. HEAD requests
   // come from link checkers, not people, so they are not counted.
@@ -260,9 +263,34 @@ export async function pruneAttempts(db: D1Database, now = Date.now()) {
   await db.prepare('DELETE FROM create_attempts WHERE ts < ?').bind(now - HOUR).run(); // uses create_attempts_time
 }
 
+/**
+ * Screens links again a day after their last check, because a safe page can turn malicious later.
+ * Flagged links stop redirecting, and come back if Google clears them. If the lookup fails nothing
+ * is updated, so the same links are due again next hour.
+ * ponytail: 500 links (one Google request) an hour, so 12,000 a day; loop batches beyond that.
+ */
+export async function recheckLinks(env: Env, now = Date.now()) {
+  if (env.URL_SCREENING === 'off') return;
+  const { results } = await env.DB
+    .prepare(`SELECT id, url FROM links WHERE checked_at < ?1 AND (expires_at IS NULL OR expires_at > ?2)
+              ORDER BY checked_at LIMIT 500`)
+    .bind(now - 24 * HOUR, now)
+    .all<Pick<Link, 'id' | 'url'>>();
+  if (results.length === 0) return;
+
+  const unsafe = new Set(await unsafeUrls(results.map((l) => l.url), env.SAFE_BROWSING_KEY));
+  const ids = (links: typeof results) => JSON.stringify(links.map((l) => l.id)); // D1 allows only 100 bound values
+  await env.DB
+    .prepare(`UPDATE links SET checked_at = ?1, blocked = id IN (SELECT value FROM json_each(?2))
+              WHERE id IN (SELECT value FROM json_each(?3))`)
+    .bind(now, ids(results.filter((l) => unsafe.has(l.url))), ids(results))
+    .run();
+}
+
 export default {
   fetch: app.fetch,
   async scheduled(_controller, env) {
     await pruneAttempts(env.DB);
+    await recheckLinks(env);
   },
 } satisfies ExportedHandler<Env>;

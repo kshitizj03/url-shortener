@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# One run per branch at a time, in push order. Limiting only the deploy job let two quick merges
+# finish their tests out of order, so the older commit could deploy over the newer one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false # never stop a deploy halfway; queue the next one instead
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -41,9 +47,6 @@ jobs:
     environment:
       name: production # add "required reviewers" here in GitHub to approve each deploy
       url: https://url-shortener.kshitizj.workers.dev
-    concurrency:
-      group: production
-      cancel-in-progress: false # never stop a deploy halfway; queue the next one instead
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

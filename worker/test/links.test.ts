@@ -1,7 +1,7 @@
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import worker, { pruneAttempts } from '../src/index';
+import worker, { pruneAttempts, recheckLinks } from '../src/index';
 import { parseUserAgent, randomSlug, rateLimitKey } from '../src/lib';
 
 const ORIGIN = 'https://sho.rt';
@@ -195,7 +195,7 @@ describe('url screening', () => {
   const mockGoogle = (make: () => Response) => vi.spyOn(globalThis, 'fetch').mockImplementation(async () => make());
 
   it('blocks URLs Google flags', async () => {
-    const fetchSpy = mockGoogle(() => Response.json({ matches: [{ threatType: 'SOCIAL_ENGINEERING' }] }));
+    const fetchSpy = mockGoogle(() => Response.json({ matches: [{ threatType: 'SOCIAL_ENGINEERING', threat: { url: 'https://phish.example/login' } }] }));
     const res = await create({ url: 'https://phish.example/login' }, screening);
     expect(res.status).toBe(400);
     expect(await errorOf(res)).toContain('unsafe');
@@ -205,7 +205,7 @@ describe('url screening', () => {
   });
 
   it('counts flagged URLs toward the rate limit, so Google is not called without bound', async () => {
-    const google = mockGoogle(() => Response.json({ matches: [{ threatType: 'MALWARE' }] }));
+    const google = mockGoogle(() => Response.json({ matches: [{ threatType: 'MALWARE', threat: { url: 'https://bad.example/' } }] }));
     const ip = freshIp();
     const statuses = [];
     for (let i = 0; i < 6; i++) statuses.push((await create({ url: `https://bad${i}.example/` }, { ...screening, ip })).status);
@@ -223,6 +223,53 @@ describe('url screening', () => {
     mockGoogle(() => new Response('quota exceeded', { status: 429 }));
     expect((await create({ url: 'https://example.com' }, screening)).status).toBe(503);
     expect((await create({ url: 'https://example.com' }, { env: { URL_SCREENING: '', SAFE_BROWSING_KEY: '' } })).status).toBe(503);
+  });
+});
+
+describe('daily recheck', () => {
+  const bad = 'https://turned-bad.example/';
+  const google = (...urls: string[]) => vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+    Response.json(urls.length ? { matches: urls.map((url) => ({ threatType: 'MALWARE', threat: { url } })) } : {}));
+  // Tests visit a link only after rechecking it, because the redirect cache may hold it for 5 minutes.
+  const recheck = (days = 0) => recheckLinks({ ...env, URL_SCREENING: '', SAFE_BROWSING_KEY: 'test-key' }, Date.now() + days * 25 * HOUR_MS);
+
+  it('stops redirecting links that became unsafe, and tells their owner', async () => {
+    const [unsafe, safe] = [await createOk({ url: bad }), await createOk()];
+    google(bad);
+    await recheck(1);
+    const res = await call(`/${unsafe.slug}`);
+    expect(res.status).toBe(403);
+    expect(res.headers.get('Location')).toBeNull();
+    expect((await call(`/${safe.slug}`)).status).toBe(302);
+    const stats = await (await call(`/api/links/${unsafe.slug}`, auth(unsafe.manageToken))).json<any>();
+    expect(stats.blocked).toBe(true);
+  });
+
+  it('restores a link once Google clears it', async () => {
+    const link = await createOk({ url: bad });
+    google(bad);
+    await recheck(1);
+    google();
+    await recheck(2);
+    expect((await call(`/${link.slug}`)).status).toBe(302);
+  });
+
+  it('does not ask Google again about links checked within a day', async () => {
+    await createOk();
+    const fetchSpy = google();
+    await recheck(3);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    await recheck(3);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps links due for the next run when Google is down', async () => {
+    await createOk();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('', { status: 500 }));
+    await expect(recheck(4)).rejects.toThrow('500');
+    const fetchSpy = google();
+    await recheck(4);
+    expect(fetchSpy).toHaveBeenCalled();
   });
 });
 
@@ -276,6 +323,13 @@ describe('redirect', () => {
     const link = await createOk();
     const laggingReplica = { prepare: () => ({ bind: () => ({ first: async () => null }) }) };
     const db = { prepare: (sql: string) => env.DB.prepare(sql), withSession: () => laggingReplica } as unknown as D1Database;
+    expect((await call(`/${link.slug}`, {}, { env: { DB: db } })).status).toBe(302);
+  });
+
+  it('uses the primary when the replica read fails', async () => {
+    const link = await createOk();
+    const brokenReplica = { prepare: () => ({ bind: () => ({ first: async () => { throw new Error('no such column: blocked'); } }) }) };
+    const db = { prepare: (sql: string) => env.DB.prepare(sql), withSession: () => brokenReplica } as unknown as D1Database;
     expect((await call(`/${link.slug}`, {}, { env: { DB: db } })).status).toBe(302);
   });
 

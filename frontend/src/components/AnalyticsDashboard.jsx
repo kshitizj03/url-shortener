@@ -100,6 +100,11 @@ function AnalyticsDashboard({ links, onDelete }) {
 
       {stats && (
         <div className="space-y-6">
+          {stats.blocked && (
+            <div role="alert" className="p-4 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm">
+              This link is turned off: Google Safe Browsing lists its destination as possibly unsafe. It is checked again every day.
+            </div>
+          )}
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="p-6 bg-linear-to-br from-blue-600 to-blue-700 rounded-xl text-white">
               <p className="text-sm opacity-90">Human clicks, last {stats.days} days</p>
