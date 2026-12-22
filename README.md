@@ -27,16 +27,20 @@ on the front. Vitest and GitHub Actions to test and deploy.
 
 ## How a redirect works
 
-```mermaid
-flowchart LR
-  visit(["GET /aB3xY9z"]) --> cache{"Data center<br>cache"}
-  cache -- hit --> redirect["302 redirect"]
-  cache -- miss --> replica[("Nearest D1<br>replica")]
-  replica -- found --> redirect
-  replica -- "not there" --> primary[("Primary<br>D1")]
-  primary -- found --> redirect
-  primary -- "not there" --> missing["404 page"]
-  redirect -. "after the response" .-> click[("Record<br>the click")]
+```
+GET /aB3xY9z
+     │
+     ▼
+Data center cache ─── hit ───► 302 redirect, then save the click
+     │ miss
+     ▼
+Nearest D1 replica ── found ─► 302 redirect, then save the click
+     │ not there
+     ▼
+Primary D1 database ─ found ─► 302 redirect, then save the click
+     │ not there
+     ▼
+404 page
 ```
 
 - **Nobody waits for analytics.** The click is saved after the redirect is sent.
