@@ -16,6 +16,10 @@ type Ctx = Context<{ Bindings: Env }>;
 const HOUR = 3_600_000;
 const DEFAULT_CREATE_LIMIT = 20;
 const STATS_DAYS = 30;
+// Database rows one person can read through stats: 500,000 at once, then 100,000 an hour. That is about
+// 3 million in a day, of the 5 million the free plan allows for everything. See statsWait.
+const STATS_MS_PER_ROW = HOUR / 100_000;
+const STATS_BURST = 5 * HOUR;
 const SLUG = '[A-Za-z0-9_-]{3,32}';
 // A deleted link keeps its row with an empty url (see the DELETE route), so every lookup skips those.
 // ponytail: Cache API is per data center, so after a delete other data centers can serve the old
@@ -66,6 +70,34 @@ async function authorize(c: Ctx, slug: string): Promise<Link | Response> {
   return ok ? link : c.json({ error: 'Invalid or missing manage token' }, 401);
 }
 
+/** Who is asking, for rate limits: a salted hash, so no IP address is stored. */
+function personHash(c: Ctx): Promise<string> {
+  if (!c.env.IP_SALT) throw new Error('IP_SALT secret is not set'); // never hash IPs with a guessable salt
+  return sha256(`${c.env.IP_SALT}:${rateLimitKey(c.req.header('CF-Connecting-IP') ?? 'unknown')}`);
+}
+
+/**
+ * Charges this person for one stats view. Returns 0 if they may have it, else the seconds to wait.
+ * The cost is the rows the view reads: about 3 per recent click with this count (measured), and at
+ * least 1,000 so that empty links are not free. It is one statement, so views requested at the same
+ * moment can't share a budget, and SQLite only counts the clicks if the WHERE lets the person in.
+ */
+async function statsWait(c: Ctx, linkId: number, since: number): Promise<number> {
+  const person = await personHash(c);
+  const now = Date.now();
+  const charged = await c.env.DB
+    .prepare(`INSERT INTO stats_use (person, busy_until)
+              SELECT ?1, MIN(?2 + ?3, MAX(?2, COALESCE(busy_until, 0)) + CAST(?4 * (1000 + 3 * (SELECT COUNT(*) FROM clicks WHERE link_id = ?5 AND ts >= ?6)) AS INTEGER))
+              FROM (SELECT (SELECT busy_until FROM stats_use WHERE person = ?1) AS busy_until)
+              WHERE COALESCE(busy_until, 0) < ?2 + ?7
+              ON CONFLICT (person) DO UPDATE SET busy_until = excluded.busy_until`)
+    .bind(person, now, 24 * HOUR, STATS_MS_PER_ROW, linkId, since, STATS_BURST) // a day at most, then the hash is deleted
+    .run();
+  if (charged.meta.changes > 0) return 0;
+  const busyUntil = await c.env.DB.prepare('SELECT busy_until FROM stats_use WHERE person = ?').bind(person).first<number>('busy_until');
+  return Math.max(1, Math.ceil(((busyUntil ?? now) - STATS_BURST - now) / 1000));
+}
+
 app.get('/api/health', async (c) => {
   await c.env.DB.prepare('SELECT 1').first();
   return c.json({ status: 'ok', commit: c.env.COMMIT }); // the deploy job checks that this commit is live
@@ -89,13 +121,11 @@ app.post('/api/links', zValidator('json', createBody, (result, c) => {
   const expires = expiresAt ? Date.parse(expiresAt) : null;
   if (expires !== null && expires <= now) return c.json({ error: 'expiresAt must be in the future' }, 400);
 
-  if (!c.env.IP_SALT) throw new Error('IP_SALT secret is not set'); // never hash IPs with a guessable salt
-
   // Every attempt that gets this far counts, whatever happens next (flagged URL, taken slug,
   // Safe Browsing error), so neither bad submissions nor deleting links frees budget.
   // Counting and inserting in one statement keeps the limit exact: D1 runs writes one at a time, so
   // requests sent at the same moment can't all see the same count. A refused one writes nothing.
-  const creator = await sha256(`${c.env.IP_SALT}:${rateLimitKey(c.req.header('CF-Connecting-IP') ?? 'unknown')}`);
+  const creator = await personHash(c);
   const limit = Number(c.env.CREATE_LIMIT_PER_HOUR) || DEFAULT_CREATE_LIMIT; // a missing var must not disable the limit
   const attempt = await c.env.DB
     .prepare(`INSERT INTO create_attempts (creator_hash, ts) SELECT ?1, ?2
@@ -168,15 +198,22 @@ app.get(`/api/links/:slug{${SLUG}}`, async (c) => {
   const link = await authorize(c, c.req.param('slug'));
   if (link instanceof Response) return link;
 
+  const days = lastDays(STATS_DAYS);
+  const since = Date.parse(days[0]!);
+  const wait = await statsWait(c, link.id, since);
+  if (wait > 0) {
+    c.header('Retry-After', String(wait));
+    return c.json({ error: `You have opened a lot of stats. Try again in ${Math.ceil(wait / 60)} min.` }, 429);
+  }
+
   // One scan for everything: D1 bills rows read, and a query per breakdown read each click 11 times.
   // Bounded to the last STATS_DAYS via the (link_id, ts) index, so old clicks cost nothing.
   // ponytail: still scans each recent click; add a daily rollup table if links get ~100k clicks a month.
   type Group = { day: string; country: string | null; device: string | null; browser: string | null; referrer: string | null; is_bot: number; n: number };
-  const days = lastDays(STATS_DAYS);
   const { results: groups } = await c.env.DB
     .prepare(`SELECT date(ts / 1000, 'unixepoch') AS day, country, device, browser, referrer, is_bot, COUNT(*) AS n
               FROM clicks WHERE link_id = ? AND ts >= ? GROUP BY 1, 2, 3, 4, 5, 6`)
-    .bind(link.id, Date.parse(days[0]!))
+    .bind(link.id, since)
     .all<Group>();
   const humans = groups.filter((g) => !g.is_bot);
   const sum = (list: Group[]) => list.reduce((total, g) => total + g.n, 0);
@@ -251,14 +288,19 @@ app.get(`/:slug{${SLUG}}`, async (c) => {
   if (c.req.method === 'GET') {
     const ua = parseUserAgent(c.req.header('User-Agent'));
     const cf = c.req.raw.cf as IncomingRequestCfProperties | undefined;
-    c.executionCtx.waitUntil(
+    const { id } = link;
+    const record = async () => {
+      // One person can't use up the daily writes: past the limit, visits redirect but are not counted.
+      // People behind one IP (an office, a campus) share it. If the limiter fails, count the visit.
+      const { success } = await c.env.VISIT_LIMIT.limit({ key: await personHash(c) }).catch(() => ({ success: true }));
+      if (!success) return;
       // SELECT, not VALUES: a cached link may have been deleted since, and then nothing is stored.
-      c.env.DB.prepare(`INSERT INTO clicks (link_id, ts, country, device, browser, referrer, is_bot)
-                        SELECT id, ?, ?, ?, ?, ?, ? FROM links WHERE id = ? AND url <> ''`)
-        .bind(Date.now(), cf?.country ?? null, ua.device, ua.browser, referrerHost(c.req.header('Referer')), ua.isBot ? 1 : 0, link.id)
-        .run()
-        .catch((err) => console.error('click insert failed', { slug, err: String(err) })),
-    );
+      await c.env.DB.prepare(`INSERT INTO clicks (link_id, ts, country, device, browser, referrer, is_bot)
+                              SELECT id, ?, ?, ?, ?, ?, ? FROM links WHERE id = ? AND url <> ''`)
+        .bind(Date.now(), cf?.country ?? null, ua.device, ua.browser, referrerHost(c.req.header('Referer')), ua.isBot ? 1 : 0, id)
+        .run();
+    };
+    c.executionCtx.waitUntil(record().catch((err) => console.error('click insert failed', { slug, err: String(err) })));
   }
 
   c.header('Cache-Control', 'private, max-age=0'); // every visit should reach us and be counted
@@ -280,9 +322,13 @@ app.onError((err, c) => {
     : htmlPage(500, 'Something went wrong', 'Please try this link again in a moment.'); // visitors are browsers
 });
 
-/** Attempts only matter for an hour of rate limiting. The cron is hourly, so (salted, hashed) IPs are gone within two. */
-export async function pruneAttempts(db: D1Database, now = Date.now()) {
+/**
+ * Deletes the salted IP hashes the limits no longer need. The cron is hourly, so they are gone within two
+ * hours of creating a link or normal use of stats, and about a day after very heavy use of stats.
+ */
+export async function pruneLimits(db: D1Database, now = Date.now()) {
   await db.prepare('DELETE FROM create_attempts WHERE ts < ?').bind(now - HOUR).run(); // uses create_attempts_time
+  await db.prepare('DELETE FROM stats_use WHERE busy_until < ?').bind(now).run();
 }
 
 /**
@@ -321,7 +367,7 @@ export default {
   fetch: app.fetch,
   async scheduled(_controller, env) {
     // One failing must not stop the other: rechecking is what turns unsafe links off.
-    await pruneAttempts(env.DB).catch((err) => console.error('prune failed', err));
+    await pruneLimits(env.DB).catch((err) => console.error('prune failed', err));
     await recheckLinks(env);
   },
 } satisfies ExportedHandler<Env>;

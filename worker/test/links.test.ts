@@ -1,7 +1,7 @@
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import worker, { pruneAttempts, recheckLinks } from '../src/index';
+import worker, { pruneLimits, recheckLinks } from '../src/index';
 import { parseUserAgent, randomSlug, rateLimitKey } from '../src/lib';
 
 const ORIGIN = 'https://sho.rt';
@@ -198,9 +198,9 @@ describe('rate limit', () => {
   it('prunes attempts older than an hour', async () => {
     await createOk();
     const count = () => env.DB.prepare('SELECT COUNT(*) AS n FROM create_attempts').first<number>('n');
-    await pruneAttempts(env.DB);
+    await pruneLimits(env.DB);
     expect(await count()).toBeGreaterThan(0); // still inside the hour
-    await pruneAttempts(env.DB, Date.now() + HOUR_MS + 1);
+    await pruneLimits(env.DB, Date.now() + HOUR_MS + 1);
     expect(await count()).toBe(0);
   });
 });
@@ -464,6 +464,78 @@ describe('click recording', () => {
   });
 });
 
+describe('limits per person', () => {
+  const visits = (slug: string) => env.DB.prepare('SELECT COUNT(*) AS n FROM clicks JOIN links ON links.id = link_id WHERE slug = ?').bind(slug).first<number>('n');
+  const addClicks = (slug: string, n: number) => env.DB.prepare(`INSERT INTO clicks (link_id, ts)
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+    SELECT (SELECT id FROM links WHERE slug = ?), ? FROM n`).bind(n, slug, Date.now()).run();
+
+  it('stops counting visits past 20 a minute, but always redirects', async () => {
+    const link = await createOk();
+    const ip = freshIp();
+    const statuses = await Promise.all(Array.from({ length: 50 }, async () => (await call(`/${link.slug}`, {}, { ip })).status));
+    expect(new Set(statuses)).toEqual(new Set([302]));
+    const counted = await visits(link.slug);
+    expect(counted).toBeGreaterThanOrEqual(20);
+    expect(counted).toBeLessThanOrEqual(40); // 40, not 20: the test may run across two minutes
+    await call(`/${link.slug}`); // someone else
+    expect(await visits(link.slug)).toBe(counted! + 1);
+  });
+
+  it('gives the visit limiter no IP address, and counts the visit if the limiter fails', async () => {
+    const link = await createOk();
+    const ip = freshIp();
+    const limit = vi.fn(async (_: { key: string }): Promise<{ success: boolean }> => { throw new Error('down'); });
+    expect((await call(`/${link.slug}`, {}, { ip, env: { VISIT_LIMIT: { limit } } })).status).toBe(302);
+    expect(limit.mock.calls[0]![0].key).toMatch(/^[0-9a-f]{64}$/);
+    expect(await visits(link.slug)).toBe(1);
+  });
+
+  it('stops one person from reading huge stats over and over, even at the same moment', async () => {
+    const link = await createOk();
+    await addClicks(link.slug, 170_000);
+    const ip = freshIp();
+    const open = (from = ip) => call(`/api/links/${link.slug}`, auth(link.manageToken), { ip: from });
+    const [a, b] = await Promise.all([open(), open()]);
+    expect([a!.status, b!.status].sort()).toEqual([200, 429]);
+    const refused = await open();
+    expect(refused.status).toBe(429);
+    const wait = Number(refused.headers.get('Retry-After'));
+    expect(wait).toBeGreaterThan(300); // about 11,000 rows over, at 100,000 rows an hour
+    expect(wait).toBeLessThan(500);
+    expect(await errorOf(refused)).toContain('Try again in');
+    expect((await open(freshIp())).status).toBe(200);
+
+    // Refusing must be cheap, or refused requests could use up the daily rows instead.
+    let rowsRead = 0;
+    const counting = (statement: any): any => new Proxy(statement, { get: (target, key) => {
+      if (key === 'bind') return (...args: unknown[]) => counting(target.bind(...args));
+      if (key === 'first') return async (column?: string) => { const r = await target.all(); rowsRead += r.meta.rows_read; const row = r.results[0] ?? null; return column ? row?.[column] ?? null : row; };
+      if (key === 'run' || key === 'all') return async () => { const r = await target.all(); rowsRead += r.meta.rows_read; return r; };
+      return typeof target[key] === 'function' ? target[key].bind(target) : target[key];
+    } });
+    const DB = { prepare: (sql: string) => counting(env.DB.prepare(sql)) } as unknown as D1Database;
+    expect((await call(`/api/links/${link.slug}`, auth(link.manageToken), { ip, env: { DB } })).status).toBe(429);
+    expect(rowsRead).toBeGreaterThan(0);
+    expect(rowsRead).toBeLessThanOrEqual(5);
+  });
+
+  it('lets normal use through', async () => {
+    const link = await createOk();
+    const ip = freshIp();
+    for (let i = 0; i < 40; i++) expect((await call(`/api/links/${link.slug}`, auth(link.manageToken), { ip })).status).toBe(200);
+  });
+
+  it('forgets who read stats within a day', async () => {
+    const link = await createOk();
+    await call(`/api/links/${link.slug}`, auth(link.manageToken));
+    const rows = () => env.DB.prepare('SELECT COUNT(*) AS n FROM stats_use').first<number>('n');
+    expect(await rows()).toBeGreaterThan(0);
+    await pruneLimits(env.DB, Date.now() + 24 * HOUR_MS + 1);
+    expect(await rows()).toBe(0);
+  });
+});
+
 describe('security headers', () => {
   it('leave redirects embeddable cross-origin (no CORP) but keep CORP same-origin on the API', async () => {
     const link = await createOk();
@@ -520,7 +592,7 @@ describe('stats', () => {
     expect(stats.countries).toHaveLength(10); // top 10 of 12
     expect(stats.countries[0].clicks).toBe(42);
     expect(rowsRead).toBeGreaterThan(0);
-    expect(rowsRead).toBeLessThanOrEqual(500 * 2 + 10);
+    expect(rowsRead).toBeLessThanOrEqual(500 * 3 + 10);
   });
 
   it('requires the manage token', async () => {

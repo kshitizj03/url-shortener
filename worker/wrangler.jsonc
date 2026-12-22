@@ -20,7 +20,10 @@
     // Shown by /api/health. The deploy job sets it to the commit being deployed.
     "COMMIT": "dev"
   },
-  // Hourly: delete old rate-limit rows (pruneAttempts) and screen links again that were last
+  // Visits counted per person per minute, in each Cloudflare data center (approximate). More than
+  // that still redirect. The namespace_id only has to be unique within the Cloudflare account.
+  "ratelimits": [{ "name": "VISIT_LIMIT", "namespace_id": "28011", "simple": { "limit": 20, "period": 60 } }],
+  // Hourly: delete old rate-limit rows (pruneLimits) and screen links again that were last
   // checked over a day ago (recheckLinks).
   "triggers": { "crons": ["0 * * * *"] },
   // Secrets, set with `wrangler secret put <NAME>` (local dev reads .dev.vars instead):
