@@ -219,6 +219,16 @@ describe('url screening', () => {
     expect(google).toHaveBeenCalledTimes(3);
   });
 
+  it('refuses a link whose expiry passes while Google is answering', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return Response.json({});
+    });
+    const res = await create({ url: 'https://example.com', expiresAt: new Date(Date.now() + 200).toISOString() }, screening);
+    expect(res.status).toBe(400);
+    expect(await errorOf(res)).toContain('future');
+  });
+
   it('allows URLs Google has no match for', async () => {
     mockGoogle(() => Response.json({}));
     expect((await create({ url: 'https://example.com' }, screening)).status).toBe(201);
@@ -267,6 +277,16 @@ describe('daily recheck', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     await recheck(3);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks again at the same hour the next day, not an hour late', async () => {
+    await createOk();
+    const now = Date.now() + 200 * HOUR_MS;
+    const at = (time: number) => recheckLinks({ ...env, URL_SCREENING: '', SAFE_BROWSING_KEY: 'test-key' }, time);
+    const fetchSpy = google();
+    await at(now);
+    await at(now + 24 * HOUR_MS);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
   it('keeps links due for the next run when Google is down', async () => {
@@ -400,6 +420,29 @@ describe('stats', () => {
     expect(stats.countries.some((r: any) => r.value === 'FR')).toBe(false);
   });
 
+  it('reads each recent click only a few times, because D1 bills rows read', async () => {
+    const link = await createOk();
+    await env.DB.prepare(`INSERT INTO clicks (link_id, ts, country, device, browser)
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+      SELECT (SELECT id FROM links WHERE slug = ?), ? - i, 'C' || (i % 12), 'desktop', 'Chrome' FROM n`).bind(link.slug, Date.now()).run();
+    let rowsRead = 0;
+    const counting = (statement: any): any => new Proxy(statement, { get: (target, key) => {
+      if (key === 'bind') return (...args: unknown[]) => counting(target.bind(...args));
+      if (key === 'all') return async () => { const r = await target.all(); rowsRead += r.meta.rows_read; return r; };
+      return typeof target[key] === 'function' ? target[key].bind(target) : target[key];
+    } });
+    const db = {
+      prepare: (sql: string) => counting(env.DB.prepare(sql)),
+      batch: async (list: any[]) => { const r = await env.DB.batch<any>(list); for (const x of r) rowsRead += x.meta.rows_read; return r; },
+    } as unknown as D1Database;
+    const stats = await (await call(`/api/links/${link.slug}`, auth(link.manageToken), { env: { DB: db } })).json<any>();
+    expect(stats.clicks).toBe(500);
+    expect(stats.countries).toHaveLength(10); // top 10 of 12
+    expect(stats.countries[0].clicks).toBe(42);
+    expect(rowsRead).toBeGreaterThan(0);
+    expect(rowsRead).toBeLessThanOrEqual(500 * 2 + 10);
+  });
+
   it('requires the manage token', async () => {
     const link = await createOk();
     expect((await call(`/api/links/${link.slug}`)).status).toBe(401);
@@ -437,6 +480,45 @@ describe('delete', () => {
 
     expect((await call(`/${link.slug}`)).status).toBe(404);
     expect(await clicks()).toBe(0);
+  });
+});
+
+describe('a deleted link still cached in another data center', () => {
+  // The cache is per data center: visiting first, then deleting in the database only, is what a
+  // visitor's data center sees when the delete was handled by another one.
+  const deleteElsewhere = async (link: { slug: string; manageToken: string }) => {
+    const spy = vi.spyOn(caches.default, 'delete').mockResolvedValue(true);
+    expect((await call(`/api/links/${link.slug}`, { method: 'DELETE', ...auth(link.manageToken) })).status).toBe(204);
+    spy.mockRestore();
+  };
+  const totalClicks = () => env.DB.prepare('SELECT COUNT(*) AS n FROM clicks').first<number>('n');
+
+  it('never adds its visits to a newer link', async () => {
+    const old = await createOk();
+    await call(`/${old.slug}`, { headers: { 'User-Agent': CHROME } });
+    await deleteElsewhere(old);
+    const newer = await createOk();
+    const before = await totalClicks();
+    expect((await call(`/${old.slug}`, { headers: { 'User-Agent': CHROME } })).status).toBe(302); // the known 5 minute limit
+    expect((await (await call(`/api/links/${newer.slug}`, auth(newer.manageToken))).json<any>()).clicks).toBe(0);
+    expect(await totalClicks()).toBe(before); // nothing is stored for a deleted link either
+  });
+
+  it('keeps its slug retired, so a new link can never answer with the old target', async () => {
+    const old = await createOk({ url: 'https://old.example', slug: 'retired-slug' });
+    await call('/retired-slug');
+    await deleteElsewhere(old);
+    expect((await create({ url: 'https://new.example', slug: 'retired-slug' })).status).toBe(409);
+    expect((await create({ url: 'https://new.example', slug: 'Retired-Slug' })).status).toBe(409);
+  });
+
+  it('keeps no target or token, and nothing opens it any more', async () => {
+    const old = await createOk({ url: 'https://old.example', slug: 'wiped-slug' });
+    await deleteElsewhere(old);
+    expect(await env.DB.prepare('SELECT url, token_hash FROM links WHERE slug = ?').bind('wiped-slug').first()).toEqual({ url: '', token_hash: '' });
+    expect((await call('/wiped-slug')).status).toBe(404);
+    expect((await call('/api/links/wiped-slug', auth(old.manageToken))).status).toBe(404);
+    expect((await call('/api/links/wiped-slug', auth(env.ADMIN_TOKEN))).status).toBe(404);
   });
 });
 
