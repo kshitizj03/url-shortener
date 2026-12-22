@@ -92,9 +92,12 @@ export async function isFlagged(url: string, apiKey: string): Promise<boolean> {
   return (body.matches?.length ?? 0) > 0;
 }
 
-// ponytail: keyword list, not a full UA database. Catches link-preview bots (Slack, X, WhatsApp,
-// Discord...) and scripts, which are what inflate counts. Swap for a maintained list if misses show up.
-const BOT = /bot|crawl|spider|slurp|preview|facebookexternalhit|whatsapp|telegram|slack|discord|embedly|curl|wget|python|go-http|headless/i;
+// Every current browser's UA starts with "Mozilla/" (Opera Mini: "Opera/"). HTTP libraries and scripts
+// (curl, axios, okhttp, Java...) don't, so this catches them without listing each one.
+const BROWSER = /^(Mozilla|Opera)\//;
+// ponytail: keyword list, not a full UA database, for bots that do start with "Mozilla/", mostly link
+// previews and crawlers. Swap for a maintained list if misses show up.
+const BOT = /bot|crawl|spider|slurp|preview|facebookexternalhit|whatsapp|telegram|slack|discord|embedly|headless/i;
 
 export function parseUserAgent(ua: string | undefined) {
   if (!ua) return { isBot: true, device: null, browser: null };
@@ -108,7 +111,7 @@ export function parseUserAgent(ua: string | undefined) {
     : /Chrome\/|CriOS\//.test(ua) ? 'Chrome'
     : /Safari\//.test(ua) ? 'Safari'
     : 'Other';
-  return { isBot: BOT.test(ua), device, browser };
+  return { isBot: !BROWSER.test(ua) || BOT.test(ua), device, browser };
 }
 
 export function referrerHost(referrer: string | undefined): string | null {

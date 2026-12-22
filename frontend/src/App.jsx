@@ -2,7 +2,7 @@ import { useState } from 'react'
 import ShortenForm from './components/ShortenForm'
 import ResultCard from './components/ResultCard'
 import AnalyticsDashboard from './components/AnalyticsDashboard'
-import { loadLinks, saveLinks } from './myLinks'
+import { loadLinks, updateLinks } from './myLinks'
 import { api } from './api'
 
 function App() {
@@ -11,10 +11,7 @@ function App() {
   const [loading, setLoading] = useState(false)
   const [links, setLinks] = useState(loadLinks)
 
-  const updateLinks = (next) => {
-    setLinks(next)
-    saveLinks(next)
-  }
+  const changeLinks = (change) => setLinks(updateLinks(change, links))
 
   const handleShorten = async ({ url, slug, expiresAt }) => {
     setLoading(true)
@@ -27,7 +24,7 @@ function App() {
         body: { url, slug: slug || undefined, expiresAt: expiresAt || undefined },
       })
       setResult(data)
-      updateLinks([data, ...links])
+      changeLinks((saved) => [data, ...saved])
     } catch (err) {
       setError(err.message)
     } finally {
@@ -58,7 +55,7 @@ function App() {
           <h2 className="text-xl font-semibold text-gray-800 mb-4">My Links</h2>
           <AnalyticsDashboard
             links={links}
-            onDelete={(slug) => updateLinks(links.filter((l) => l.slug !== slug))}
+            onDelete={(slug) => changeLinks((saved) => saved.filter((l) => l.slug !== slug))}
           />
         </section>
       </main>
