@@ -33,7 +33,8 @@ GET /aB3xY9z │ Cache API (5 min) ──miss──► D1 replica ► 302 redire
   real visit is redirected and counted.
 - **No IPs stored.** Country comes from Cloudflare's edge. Rate limiting uses a salted hash,
   deleted after an hour.
-- **Unsafe URLs are refused.** Every new link is checked against Google Safe Browsing.
+- **Unsafe URLs are refused.** Every new link is checked against Google Safe Browsing, then again every
+  day. A link that turns unsafe stops redirecting until Google clears it.
 - **Manage tokens instead of accounts (for now).** Creating a link returns a secret token. Only its
   SHA-256 is stored. Stats and delete need it, and the web app keeps it in the browser under My Links.
 - **Rate limit:** 20 create attempts per IP per hour (IPv6 counted per /64, `CREATE_LIMIT_PER_HOUR`).

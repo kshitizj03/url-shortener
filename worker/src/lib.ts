@@ -69,10 +69,10 @@ export function targetProblem(url: URL, selfHost: string): string | null {
 const THREAT_TYPES = ['MALWARE', 'SOCIAL_ENGINEERING', 'UNWANTED_SOFTWARE', 'POTENTIALLY_HARMFUL_APPLICATION'];
 
 /**
- * Google Safe Browsing v4 lookup. Returns true if the URL is on a threat list.
+ * Google Safe Browsing v4 lookup of up to 500 URLs. Returns the ones on a threat list.
  * Throws on network errors or a non-200 answer, so the caller can fail closed.
  */
-export async function isFlagged(url: string, apiKey: string): Promise<boolean> {
+export async function unsafeUrls(urls: string[], apiKey: string): Promise<string[]> {
   const res = await fetch(`https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${encodeURIComponent(apiKey)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -82,14 +82,14 @@ export async function isFlagged(url: string, apiKey: string): Promise<boolean> {
         threatTypes: THREAT_TYPES,
         platformTypes: ['ANY_PLATFORM'],
         threatEntryTypes: ['URL'],
-        threatEntries: [{ url }],
+        threatEntries: urls.map((url) => ({ url })),
       },
     }),
     signal: AbortSignal.timeout(3000),
   });
   if (!res.ok) throw new Error(`Safe Browsing answered ${res.status}`);
-  const body = await res.json<{ matches?: unknown[] }>();
-  return (body.matches?.length ?? 0) > 0;
+  const body = await res.json<{ matches?: { threat: { url: string } }[] }>();
+  return (body.matches ?? []).map((m) => m.threat.url);
 }
 
 // Every current browser's UA starts with "Mozilla/" (Opera Mini: "Opera/"). HTTP libraries and scripts
