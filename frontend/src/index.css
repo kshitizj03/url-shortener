@@ -29,6 +29,38 @@
   --color-red-50: #fef2f2;
   --color-red-200: #fecaca;
   --color-red-700: #b91c1c;
+
+  --color-surface: #ffffff; /* cards and header */
+  --color-link: #2563eb;
+}
+
+/*
+  Dark mode follows the device setting. The components keep one set of classes: here the neutral
+  and tint shades swap ends (gray-50 becomes the darkest, gray-900 the lightest), so contrast
+  holds. The blues stay, because they sit behind white text.
+*/
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-surface: #1e293b;
+    --color-link: #93c5fd;
+    --color-blue-50: #0f172a;
+    --color-indigo-100: #141d3b;
+    --color-gray-50: #0f172a;
+    --color-gray-200: #334155;
+    --color-gray-300: #475569;
+    --color-gray-400: #94a3b8;
+    --color-gray-500: #a3b1c6;
+    --color-gray-600: #b6c2d3;
+    --color-gray-700: #cbd5e1;
+    --color-gray-800: #e2e8f0;
+    --color-gray-900: #f8fafc;
+    --color-green-50: #052e16;
+    --color-green-200: #166534;
+    --color-green-700: #86efac;
+    --color-red-50: #450a0a;
+    --color-red-200: #7f1d1d;
+    --color-red-700: #fca5a5;
+  }
 }
 
 /*
