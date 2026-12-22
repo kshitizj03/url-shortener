@@ -122,6 +122,12 @@ describe('create validation', () => {
     expect(res.status).toBe(413);
   });
 
+  it('answers broken JSON with 400: it is the client\'s mistake, not a server error', async () => {
+    const res = await create('{"url": "https://example.com"');
+    expect(res.status).toBe(400);
+    expect(await errorOf(res)).toContain('JSON');
+  });
+
   it('refuses to run without IP_SALT instead of hashing IPs with a guessable salt', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     expect((await create({ url: 'https://example.com' }, { env: { IP_SALT: '' } })).status).toBe(500);

@@ -1,5 +1,6 @@
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
+import { HTTPException } from 'hono/http-exception';
 import { secureHeaders } from 'hono/secure-headers';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
@@ -252,13 +253,14 @@ app.notFound((c) =>
 );
 
 app.onError((err, c) => {
+  if (err instanceof HTTPException) return c.json({ error: err.message }, err.status); // only the body parser throws these: broken JSON
   console.error('unhandled', { path: c.req.path, err: String(err) });
   return c.req.path.startsWith('/api/')
     ? c.json({ error: 'Internal server error' }, 500)
     : htmlPage(500, 'Something went wrong', 'Please try this link again in a moment.'); // visitors are browsers
 });
 
-/** Attempts only matter for an hour of rate limiting, so (salted, hashed) IPs are not kept longer. */
+/** Attempts only matter for an hour of rate limiting. The cron is hourly, so (salted, hashed) IPs are gone within two. */
 export async function pruneAttempts(db: D1Database, now = Date.now()) {
   await db.prepare('DELETE FROM create_attempts WHERE ts < ?').bind(now - HOUR).run(); // uses create_attempts_time
 }
