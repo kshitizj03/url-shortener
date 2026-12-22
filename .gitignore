@@ -26,12 +26,5 @@ npm-debug.log*
 .DS_Store
 Thumbs.db
 
-# Prisma
-prisma/*.db
-prisma/*.db-journal
-
 # Testing
 coverage/
-
-# Docker
-.docker/

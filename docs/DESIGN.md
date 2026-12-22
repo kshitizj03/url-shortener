@@ -40,11 +40,24 @@ It is a small sample: 2 of the 8 first visits with replicas were still slow (374
 | One SQL database | Uniqueness, stats and rate limits are plain SQL, with nothing to keep in sync | One database handles writes one at a time |
 | Refuse new links if Safe Browsing is down | An unscreened link can hurt people; a failed create can be retried | Creating links depends on Google. Redirects don't |
 
+## Link IDs
+
+Each link has two: the database's own integer key, which is never shown, and the slug people see.
+
+- **Slugs are case-sensitive base62** (`0-9a-zA-Z`). Short links are clicked or scanned far more often than
+  typed, so a shorter code is worth more than one that is easy to type.
+- **No two slugs may differ only by case.** A second unique index on `lower(slug)` refuses `MY-LAUNCH` when
+  `my-launch` exists. Visiting a link with the wrong case is a 404, never someone else's link. The database
+  enforces it, so there is no gap between checking and inserting.
+- **Room:** 62^7 is about 3.5 trillion codes, and the case rule leaves 36^7, about 78 billion. After 3
+  collisions in a row the slug grows to 8 characters, so creating a link doesn't start failing as it fills up.
+
 ## Consistency
 
 - **New link:** works at once. Replicas lag, but a miss is always checked on the primary.
 - **Slugs:** a unique index on the primary decides, so two people can't claim the same one.
-- **Deleted or blocked link:** can keep redirecting for about 5 minutes from other data centers' caches.
+- **Deleted or blocked link:** can keep redirecting for about 5 minutes from data center caches. (A delete
+  clears the cache only where the request arrived.)
   Accepted, because the alternative is a database read on every click.
 - **Expired link:** stops on time. The expiry is stored in the cached copy and checked on every visit.
 
@@ -52,11 +65,18 @@ It is a small sample: 2 of the 8 first visits with replicas were still slow (374
 
 Each visit writes 2 rows: the click and its index entry.
 
-| | Free plan allows, per day | Visits per day |
+| | Free plan allows | Visits it covers |
 |---|---|---|
-| Rows written | 100,000 | **50,000** (the first limit) |
-| Worker requests | 100,000 | 100,000 |
-| Rows read by redirects | 5 million | over 2 million, before caching |
+| Rows written | 100,000 a day | **50,000 a day** (the first limit) |
+| Worker requests | 100,000 a day | 100,000 a day |
+| Rows read by redirects | 5 million a day | over 2 million a day, before caching |
+| Database size | 500 MB | about 7.5 million in total: 5 months at 50,000 a day |
+
+- A click takes about 65 bytes with its index entry (measured locally with 100,000 of them).
+- The daily Safe Browsing check also writes 2 rows per link. It covers up to 12,000 links a day, which would
+  use 24,000 of the 100,000 rows.
+- Old clicks are never deleted, although stats only show the last 30 days. Clean-up is the first thing to add
+  if the database starts to fill.
 
 ## At 100 times that
 
@@ -65,7 +85,7 @@ things break:
 
 1. **Click writes.** D1 runs queries one at a time and an insert takes milliseconds, so peaks would
    queue up. Fix: send clicks to a queue and insert them in batches.
-2. **Storage.** At roughly 100 bytes a click (an estimate), that is 500 MB a day against a 10 GB limit.
+2. **Storage.** At 65 bytes a click, that is 325 MB a day, so the paid plan's 10 GB limit is a month away.
    Fix: keep daily totals per link, and delete raw clicks after 30 days.
 3. **Cost.** On the paid plan, writes would be about $250 a month and requests about $42. Daily totals
    help here too, if they are added up before they are written.
