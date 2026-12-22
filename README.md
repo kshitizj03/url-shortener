@@ -5,6 +5,8 @@ Worker and one D1 (SQLite) database: no servers, no Redis, and it fits the free 
 
 **Live:** https://url-shortener.kshitizj.workers.dev
 
+![Click analytics for one link, shown with demo data](docs/dashboard.png)
+
 > **V1** (Express + Prisma + Postgres + Redis, Snowflake IDs) is preserved at tag
 > [`v1.0.0`](https://github.com/kshitizj03/url-shortener/tree/v1.0.0) and branch `v1`. Why V2 replaced it is under [What changed from V1](#what-changed-from-v1).
 
@@ -24,7 +26,8 @@ GET /aB3xY9z │ Cache API (5 min) ──miss──► D1 links ──► 302 re
 - **Short, unguessable slugs.** 7 random base62 characters, or a custom slug. See [ID design](#id-design).
 - **The redirect never waits on analytics.** The click row is written after the 302 is sent.
 - **Bot-filtered stats.** Link previews from Slack, X, WhatsApp, Discord and scripts are counted
-  separately instead of inflating clicks.
+  separately instead of inflating clicks. Browser prefetches are declined with a 503, so only the
+  real visit is redirected and counted.
 - **No IPs stored.** Country comes from Cloudflare's edge. Rate limiting uses a salted hash,
   deleted after an hour.
 - **Unsafe URLs are refused.** Every new link is checked against Google Safe Browsing.
