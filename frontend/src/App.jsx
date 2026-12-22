@@ -2,7 +2,7 @@ import { useState } from 'react'
 import ShortenForm from './components/ShortenForm'
 import ResultCard from './components/ResultCard'
 import AnalyticsDashboard from './components/AnalyticsDashboard'
-import { loadLinks, updateLinks } from './myLinks'
+import { allSaved, loadLinks, updateLinks } from './myLinks'
 import { api } from './api'
 
 function App() {
@@ -11,7 +11,7 @@ function App() {
   const [loading, setLoading] = useState(false)
   const [links, setLinks] = useState(loadLinks)
 
-  const changeLinks = (change) => setLinks(updateLinks(change, links))
+  const changeLinks = (change) => setLinks(updateLinks(change))
 
   const handleShorten = async ({ url, slug, expiresAt }) => {
     setLoading(true)
@@ -23,13 +23,18 @@ function App() {
         method: 'POST',
         body: { url, slug: slug || undefined, expiresAt: expiresAt || undefined },
       })
-      setResult(data)
       changeLinks((saved) => [data, ...saved])
+      setResult({ ...data, saved: allSaved() })
     } catch (err) {
       setError(err.message)
     } finally {
       setLoading(false)
     }
+  }
+
+  const handleDeleted = (slug) => {
+    changeLinks((saved) => saved.filter((l) => l.slug !== slug))
+    setResult((shown) => (shown?.slug === slug ? null : shown)) // don't keep offering a dead link and QR code
   }
 
   return (
@@ -55,7 +60,7 @@ function App() {
           <h2 className="text-xl font-semibold text-gray-800 mb-4">My Links</h2>
           <AnalyticsDashboard
             links={links}
-            onDelete={(slug) => changeLinks((saved) => saved.filter((l) => l.slug !== slug))}
+            onDelete={handleDeleted}
           />
         </section>
       </main>

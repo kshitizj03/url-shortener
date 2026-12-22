@@ -42,9 +42,14 @@ function AnalyticsDashboard({ links, onDelete }) {
     setLoading(true)
     setError(null)
     setStats(null)
-    const load = () => api(`/api/links/${link.slug}`, { token: link.manageToken })
-      .then((data) => { if (!cancelled) { setStats(data); setError(null) } })
-      .catch((err) => !cancelled && setError(err.message))
+    let latest = 0 // answers can arrive out of order; only the newest request may update the page
+    const load = () => {
+      const request = ++latest
+      const isCurrent = () => !cancelled && request === latest
+      return api(`/api/links/${link.slug}`, { token: link.manageToken })
+        .then((data) => { if (isCurrent()) { setStats(data); setError(null) } })
+        .catch((err) => isCurrent() && setError(err.message))
+    }
     load().finally(() => !cancelled && setLoading(false))
     // Opening a short link leaves this tab: refresh on return, so the new click shows up.
     window.addEventListener('focus', load)
@@ -52,7 +57,7 @@ function AnalyticsDashboard({ links, onDelete }) {
   }, [link])
 
   const handleDelete = async () => {
-    if (!confirm(`Delete ${link.shortUrl}? Its analytics are deleted too.`)) return
+    if (!confirm(`Delete ${link.shortUrl}? Its analytics are deleted too, and its short name can never be used again.`)) return
     setError(null)
     try {
       await api(`/api/links/${link.slug}`, { method: 'DELETE', token: link.manageToken })
