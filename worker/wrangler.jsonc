@@ -15,8 +15,10 @@
     }
   ],
   "vars": {
-    // Create attempts allowed per IP per hour, successful or not.
-    "CREATE_LIMIT_PER_HOUR": "20"
+    // Create attempts allowed per IP per hour. Every request with valid input counts, successful or not.
+    "CREATE_LIMIT_PER_HOUR": "20",
+    // Shown by /api/health. The deploy job sets it to the commit being deployed.
+    "COMMIT": "dev"
   },
   // Hourly: delete old rate-limit rows (pruneAttempts) and screen links again that were last
   // checked over a day ago (recheckLinks).
@@ -25,5 +27,10 @@
   //   IP_SALT            required, any long random string
   //   SAFE_BROWSING_KEY  required, link creation fails closed without it
   //   ADMIN_TOKEN        optional, 32+ chars, lets the operator view or delete any link
-  "observability": { "enabled": true }
+  // Errors only. Cloudflare's automatic request logs ("invocation logs") include the visitor's IP
+  // address, and this app promises not to store those.
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
+  // Otherwise old versions, with their old bugs, stay reachable at their own URLs on the live database.
+  "workers_dev": true,
+  "preview_urls": false
 }

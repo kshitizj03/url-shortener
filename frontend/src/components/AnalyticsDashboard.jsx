@@ -14,7 +14,7 @@ function Breakdown({ title, rows }) {
       ) : (
         <ul className="space-y-1 text-sm">
           {rows.map((r) => (
-            <li key={r.value ?? 'unknown'} className="flex justify-between gap-2">
+            <li key={r.value ?? ''} className="flex justify-between gap-2">
               <span className="truncate">{r.value ?? 'Unknown'}</span>
               <span className="font-mono text-gray-600">{r.clicks}</span>
             </li>
@@ -35,6 +35,7 @@ function AnalyticsDashboard({ links, onDelete }) {
   const [stats, setStats] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+  const [deleting, setDeleting] = useState(false)
 
   useEffect(() => {
     if (!link) return
@@ -42,23 +43,31 @@ function AnalyticsDashboard({ links, onDelete }) {
     setLoading(true)
     setError(null)
     setStats(null)
-    const load = () => api(`/api/links/${link.slug}`, { token: link.manageToken })
-      .then((data) => { if (!cancelled) { setStats(data); setError(null) } })
-      .catch((err) => !cancelled && setError(err.message))
+    let latest = 0 // answers can arrive out of order; only the newest request may update the page
+    const load = () => {
+      const request = ++latest
+      const isCurrent = () => !cancelled && request === latest
+      return api(`/api/links/${link.slug}`, { token: link.manageToken })
+        .then((data) => { if (isCurrent()) { setStats(data); setError(null) } })
+        .catch((err) => isCurrent() && setError(err.message))
+    }
     load().finally(() => !cancelled && setLoading(false))
     // Opening a short link leaves this tab: refresh on return, so the new click shows up.
     window.addEventListener('focus', load)
     return () => { cancelled = true; window.removeEventListener('focus', load) }
-  }, [link])
+  }, [link?.slug, link?.manageToken]) // not [link]: the list is rebuilt on every change, so its objects are always new
 
   const handleDelete = async () => {
-    if (!confirm(`Delete ${link.shortUrl}? Its analytics are deleted too.`)) return
+    if (!confirm(`Delete ${link.shortUrl}? Its analytics are deleted too, and its short name can never be used again.`)) return
     setError(null)
+    setDeleting(true) // locks the link picker, so the result can't land on another link
     try {
       await api(`/api/links/${link.slug}`, { method: 'DELETE', token: link.manageToken })
     } catch (err) {
       // 404 means it is already gone (for example, taken down), so forget it locally anyway.
       if (err.status !== 404) return setError(err.message)
+    } finally {
+      setDeleting(false)
     }
     setStats(null)
     onDelete(link.slug)
@@ -80,6 +89,7 @@ function AnalyticsDashboard({ links, onDelete }) {
           id="link-select"
           value={link.slug}
           onChange={(e) => setSelected(e.target.value)}
+          disabled={deleting}
           className="flex-1 min-w-0 px-3 py-2 border border-gray-300 rounded-lg"
         >
           {links.map((l) => (
@@ -88,9 +98,10 @@ function AnalyticsDashboard({ links, onDelete }) {
         </select>
         <button
           onClick={handleDelete}
-          className="px-4 py-2 text-sm font-medium text-red-700 border border-red-200 rounded-lg hover:bg-red-50"
+          disabled={deleting}
+          className="px-4 py-2 text-sm font-medium text-red-700 border border-red-200 rounded-lg hover:bg-red-50 disabled:opacity-50"
         >
-          Delete
+          {deleting ? 'Deleting...' : 'Delete'}
         </button>
       </div>
 

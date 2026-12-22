@@ -103,6 +103,9 @@ describe('create validation', () => {
     [{ url: 'http://localhost./' }, 'public domain'],
     [{ url: 'http://router.local./admin' }, 'public domain'],
     [{ url: `${ORIGIN}./abc1234` }, 'this shortener'],
+    [{ url: `${ORIGIN}:8443/abc1234` }, 'this shortener'],
+    [{ url: 'http://router.home.arpa/' }, 'public domain'],
+    [{ url: 'http://nas.localdomain/' }, 'public domain'],
     [{ url: `${ORIGIN}../abc1234` }, 'this shortener'],
     [{ url: 'https://example.com', slug: 'API' }, 'reserved'],
     [{ url: 'https://example.com', slug: 'a b' }, 'slug'],
@@ -142,6 +145,13 @@ describe('rate limit', () => {
     expect(blocked.status).toBe(429);
     expect(Number(blocked.headers.get('Retry-After'))).toBeGreaterThan(0);
     expect((await create({ url: 'https://example.com' })).status).toBe(201);
+  });
+
+  it('holds for requests sent at the same moment', async () => {
+    const ip = freshIp();
+    const statuses = await Promise.all(Array.from({ length: 20 }, async () => (await create({ url: 'https://example.com' }, { ip })).status));
+    expect(statuses.filter((s) => s === 201)).toHaveLength(3);
+    expect(statuses.filter((s) => s === 429)).toHaveLength(17);
   });
 
   it('counts a whole IPv6 /64 as one client', async () => {
@@ -219,6 +229,16 @@ describe('url screening', () => {
     expect(google).toHaveBeenCalledTimes(3);
   });
 
+  it('refuses a link whose expiry passes while Google is answering', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return Response.json({});
+    });
+    const res = await create({ url: 'https://example.com', expiresAt: new Date(Date.now() + 200).toISOString() }, screening);
+    expect(res.status).toBe(400);
+    expect(await errorOf(res)).toContain('future');
+  });
+
   it('allows URLs Google has no match for', async () => {
     mockGoogle(() => Response.json({}));
     expect((await create({ url: 'https://example.com' }, screening)).status).toBe(201);
@@ -238,6 +258,17 @@ describe('daily recheck', () => {
     Response.json(urls.length ? { matches: urls.map((url) => ({ threatType: 'MALWARE', threat: { url } })) } : {}));
   // Tests visit a link only after rechecking it, because the redirect cache may hold it for 5 minutes.
   const recheck = (days = 0) => recheckLinks({ ...env, URL_SCREENING: '', SAFE_BROWSING_KEY: 'test-key' }, Date.now() + days * 25 * HOUR_MS);
+
+  it('still runs when clearing old rate-limit rows fails', async () => {
+    const link = await createOk({ url: bad });
+    await env.DB.prepare('UPDATE links SET checked_at = 0 WHERE slug = ?').bind(link.slug).run();
+    google(bad);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const DB = new Proxy(env.DB, { get: (db: any, key) => key !== 'prepare' ? db[key].bind(db)
+      : (sql: string) => { if (sql.startsWith('DELETE FROM create_attempts')) throw new Error('quota'); return db.prepare(sql); } }) as D1Database;
+    await worker.scheduled({} as any, { ...env, DB, URL_SCREENING: '', SAFE_BROWSING_KEY: 'test-key' } as any);
+    expect((await call(`/${link.slug}`)).status).toBe(403);
+  });
 
   it('stops redirecting links that became unsafe, and tells their owner', async () => {
     const [unsafe, safe] = [await createOk({ url: bad }), await createOk()];
@@ -267,6 +298,45 @@ describe('daily recheck', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     await recheck(3);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks again at the same hour the next day, not an hour late', async () => {
+    await createOk();
+    const now = Date.now() + 200 * HOUR_MS;
+    const at = (time: number) => recheckLinks({ ...env, URL_SCREENING: '', SAFE_BROWSING_KEY: 'test-key' }, time);
+    const fetchSpy = google();
+    await at(now);
+    await at(now + 24 * HOUR_MS);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips expired and deleted links, and reads each of them only once', async () => {
+    const expired = await createOk();
+    const deleted = await createOk({ url: 'https://deleted.example' });
+    await env.DB.prepare('UPDATE links SET expires_at = ? WHERE slug = ?').bind(Date.now(), expired.slug).run();
+    await call(`/api/links/${deleted.slug}`, { method: 'DELETE', ...auth(deleted.manageToken) });
+    const fetchSpy = google();
+    await recheck(300);
+    for (const [, init] of fetchSpy.mock.calls) expect(String(init!.body)).not.toMatch(/"url":""|deleted\.example/);
+    // Nothing dead is left where the next runs look, or they would read past it every hour, forever.
+    const due = 'SELECT COUNT(*) AS n FROM links WHERE checked_at < ?';
+    expect(await env.DB.prepare(due).bind(Date.now() + 299 * 25 * HOUR_MS).first<number>('n')).toBe(0);
+  });
+
+  it('updates more links than D1 allows bound values', async () => {
+    await env.DB.prepare(`INSERT INTO links (slug, url, token_hash, created_at)
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150) SELECT 'many-' || i, 'https://many.example/', 'x', 1 FROM n`).run();
+    google('https://many.example/');
+    await recheck(400);
+    expect(await env.DB.prepare("SELECT SUM(blocked) AS n FROM links WHERE slug LIKE 'many-%'").first<number>('n')).toBe(150);
+  });
+
+  it('fails instead of marking links safe when a flagged URL matches none of them', async () => {
+    const link = await createOk({ url: bad });
+    google('https://turned-bad.example'); // same page, written differently
+    await expect(recheck(500)).rejects.toThrow('unknown URL');
+    const row = await env.DB.prepare('SELECT checked_at FROM links WHERE slug = ?').bind(link.slug).first<number>('checked_at');
+    expect(row).toBeLessThan(Date.now() + HOUR_MS); // still due
   });
 
   it('keeps links due for the next run when Google is down', async () => {
@@ -364,6 +434,36 @@ describe('redirect', () => {
   });
 });
 
+describe('click recording', () => {
+  const clicksOf = async (slug: string) => (await env.DB.prepare(
+    'SELECT referrer, is_bot FROM clicks JOIN links ON links.id = link_id WHERE slug = ?').bind(slug).all<{ referrer: string | null; is_bot: number }>()).results;
+
+  it('does not store a referrer longer than any real host name', async () => {
+    const link = await createOk();
+    for (const Referer of [`x://${'a'.repeat(8000)}`, `https://${'a.'.repeat(3000)}example/`]) {
+      expect((await call(`/${link.slug}`, { headers: { Referer, 'User-Agent': CHROME } })).status).toBe(302);
+    }
+    expect((await clicksOf(link.slug)).map((c) => c.referrer)).toEqual([null, null]);
+  });
+
+  it('never stops the redirect, even if saving the click fails', async () => {
+    const link = await createOk();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const DB = {
+      withSession: () => env.DB,
+      prepare: (sql: string) => { if (sql.startsWith('INSERT')) return { bind: () => ({ run: async () => { throw new Error('quota') } }) }; return env.DB.prepare(sql); },
+    } as unknown as D1Database;
+    expect((await call(`/${link.slug}`, { headers: { 'User-Agent': CHROME } }, { env: { DB } })).status).toBe(302);
+    expect(await clicksOf(link.slug)).toEqual([]);
+  });
+
+  it('spots bots that call themselves Mozilla', async () => {
+    const link = await createOk();
+    await call(`/${link.slug}`, { headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)' } });
+    expect((await clicksOf(link.slug)).map((c) => c.is_bot)).toEqual([1]);
+  });
+});
+
 describe('security headers', () => {
   it('leave redirects embeddable cross-origin (no CORP) but keep CORP same-origin on the API', async () => {
     const link = await createOk();
@@ -398,6 +498,29 @@ describe('stats', () => {
     expect(stats.clicks).toBe(1);
     expect(stats.browsers).toEqual([{ value: 'Chrome', clicks: 1 }]);
     expect(stats.countries.some((r: any) => r.value === 'FR')).toBe(false);
+  });
+
+  it('reads each recent click only a few times, because D1 bills rows read', async () => {
+    const link = await createOk();
+    await env.DB.prepare(`INSERT INTO clicks (link_id, ts, country, device, browser)
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+      SELECT (SELECT id FROM links WHERE slug = ?), ? - i, 'C' || (i % 12), 'desktop', 'Chrome' FROM n`).bind(link.slug, Date.now()).run();
+    let rowsRead = 0;
+    const counting = (statement: any): any => new Proxy(statement, { get: (target, key) => {
+      if (key === 'bind') return (...args: unknown[]) => counting(target.bind(...args));
+      if (key === 'all') return async () => { const r = await target.all(); rowsRead += r.meta.rows_read; return r; };
+      return typeof target[key] === 'function' ? target[key].bind(target) : target[key];
+    } });
+    const db = {
+      prepare: (sql: string) => counting(env.DB.prepare(sql)),
+      batch: async (list: any[]) => { const r = await env.DB.batch<any>(list); for (const x of r) rowsRead += x.meta.rows_read; return r; },
+    } as unknown as D1Database;
+    const stats = await (await call(`/api/links/${link.slug}`, auth(link.manageToken), { env: { DB: db } })).json<any>();
+    expect(stats.clicks).toBe(500);
+    expect(stats.countries).toHaveLength(10); // top 10 of 12
+    expect(stats.countries[0].clicks).toBe(42);
+    expect(rowsRead).toBeGreaterThan(0);
+    expect(rowsRead).toBeLessThanOrEqual(500 * 2 + 10);
   });
 
   it('requires the manage token', async () => {
@@ -437,6 +560,84 @@ describe('delete', () => {
 
     expect((await call(`/${link.slug}`)).status).toBe(404);
     expect(await clicks()).toBe(0);
+  });
+});
+
+describe('a takedown whose click clean-up fails', () => {
+  it('still turns the link off', async () => {
+    const link = await createOk();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const DB = new Proxy(env.DB, { get: (db: any, key) => key !== 'prepare' && key !== 'batch' ? db[key].bind(db)
+      : key === 'batch' ? async () => { throw new Error('too many rows'); }
+      : (sql: string) => { if (sql.startsWith('DELETE FROM clicks')) throw new Error('too many rows'); return db.prepare(sql); } }) as D1Database;
+    expect((await call(`/api/links/${link.slug}`, { method: 'DELETE', ...auth(link.manageToken) }, { env: { DB } })).status).toBe(500);
+    expect((await call(`/${link.slug}`)).status).toBe(404);
+  });
+});
+
+describe('a link that changes after it was cached', () => {
+  it('says whether the lookup came from the cache', async () => {
+    const link = await createOk();
+    expect((await call(`/${link.slug}`)).headers.get('X-Cache')).toBe('MISS');
+    expect((await call(`/${link.slug}`)).headers.get('X-Cache')).toBe('HIT');
+  });
+
+  it('stops on time when it expires', async () => {
+    const link = await createOk({ url: 'https://example.com', expiresAt: new Date(Date.now() + HOUR_MS).toISOString() });
+    expect((await call(`/${link.slug}`)).status).toBe(302);
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + HOUR_MS + 1);
+    expect((await call(`/${link.slug}`)).status).toBe(410);
+  });
+
+  it('is gone at once where it was deleted, even if the read replica still has it', async () => {
+    const link = await createOk();
+    const row = await env.DB.prepare('SELECT id, url, expires_at, blocked FROM links WHERE slug = ?').bind(link.slug).first();
+    await call(`/${link.slug}`);
+    await call(`/api/links/${link.slug}`, { method: 'DELETE', ...auth(link.manageToken) });
+    const DB = {
+      prepare: (sql: string) => env.DB.prepare(sql),
+      withSession: () => ({ prepare: () => ({ bind: () => ({ first: async () => row }) }) }), // has not seen the delete
+    } as unknown as D1Database;
+    expect((await call(`/${link.slug}`, {}, { env: { DB } })).status).toBe(404);
+  });
+});
+
+describe('a deleted link still cached in another data center', () => {
+  // The cache is per data center: visiting first, then deleting in the database only, is what a
+  // visitor's data center sees when the delete was handled by another one.
+  const deleteElsewhere = async (link: { slug: string; manageToken: string }) => {
+    const spy = vi.spyOn(caches.default, 'put').mockResolvedValue();
+    expect((await call(`/api/links/${link.slug}`, { method: 'DELETE', ...auth(link.manageToken) })).status).toBe(204);
+    spy.mockRestore();
+  };
+  const totalClicks = () => env.DB.prepare('SELECT COUNT(*) AS n FROM clicks').first<number>('n');
+
+  it('never adds its visits to a newer link', async () => {
+    const old = await createOk();
+    await call(`/${old.slug}`, { headers: { 'User-Agent': CHROME } });
+    await deleteElsewhere(old);
+    const newer = await createOk();
+    const before = await totalClicks();
+    expect((await call(`/${old.slug}`, { headers: { 'User-Agent': CHROME } })).status).toBe(302); // the known 5 minute limit
+    expect((await (await call(`/api/links/${newer.slug}`, auth(newer.manageToken))).json<any>()).clicks).toBe(0);
+    expect(await totalClicks()).toBe(before); // nothing is stored for a deleted link either
+  });
+
+  it('keeps its slug retired, so a new link can never answer with the old target', async () => {
+    const old = await createOk({ url: 'https://old.example', slug: 'retired-slug' });
+    await call('/retired-slug');
+    await deleteElsewhere(old);
+    expect((await create({ url: 'https://new.example', slug: 'retired-slug' })).status).toBe(409);
+    expect((await create({ url: 'https://new.example', slug: 'Retired-Slug' })).status).toBe(409);
+  });
+
+  it('keeps no target or token, and nothing opens it any more', async () => {
+    const old = await createOk({ url: 'https://old.example', slug: 'wiped-slug' });
+    await deleteElsewhere(old);
+    expect(await env.DB.prepare('SELECT url, token_hash FROM links WHERE slug = ?').bind('wiped-slug').first()).toEqual({ url: '', token_hash: '' });
+    expect((await call('/wiped-slug')).status).toBe(404);
+    expect((await call('/api/links/wiped-slug', auth(old.manageToken))).status).toBe(404);
+    expect((await call('/api/links/wiped-slug', auth(env.ADMIN_TOKEN))).status).toBe(404);
   });
 });
 

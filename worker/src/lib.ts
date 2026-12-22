@@ -53,16 +53,16 @@ export function rateLimitKey(ip: string): string {
  * Rules for a redirect target beyond "valid http(s) URL". Returns an error message, or null if allowed.
  * `url` must already be parsed by `new URL`.
  */
-export function targetProblem(url: URL, selfHost: string): string | null {
+export function targetProblem(url: URL, selfHostname: string): string | null {
   if (url.username || url.password) return 'URLs with embedded credentials are not allowed'; // https://paypal.com@evil.com
   // A trailing dot is the same host to DNS ('localhost.' is localhost), so compare without it.
   const host = url.hostname.replace(/\.+$/, '');
   // Raw IPs are a strong phishing signal and cover private ranges (127.x, 10.x, 192.168.x, [::1]...).
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.startsWith('[')) return 'Links to raw IP addresses are not allowed';
-  if (!host.includes('.') || /\.(localhost|local|internal|lan|home|test|invalid)$/.test(host)) {
+  if (!host.includes('.') || /\.(localhost|localdomain|local|internal|lan|home|arpa|test|invalid)$/.test(host)) {
     return 'Links must point to a public domain';
   }
-  if ((url.port ? `${host}:${url.port}` : host) === selfHost) return 'Cannot shorten a link to this shortener';
+  if (host === selfHostname) return 'Cannot shorten a link to this shortener';
   return null;
 }
 
@@ -114,10 +114,12 @@ export function parseUserAgent(ua: string | undefined) {
   return { isBot: !BROWSER.test(ua) || BOT.test(ua), device, browser };
 }
 
+/** Host of the page a click came from. DNS names have at most 253 characters; anything longer is made up to fill the database. */
 export function referrerHost(referrer: string | undefined): string | null {
   if (!referrer) return null;
   try {
-    return new URL(referrer).hostname || null;
+    const { hostname } = new URL(referrer);
+    return hostname.length <= 253 ? hostname || null : null;
   } catch {
     return null;
   }

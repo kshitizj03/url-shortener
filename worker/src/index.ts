@@ -17,6 +17,7 @@ const HOUR = 3_600_000;
 const DEFAULT_CREATE_LIMIT = 20;
 const STATS_DAYS = 30;
 const SLUG = '[A-Za-z0-9_-]{3,32}';
+// A deleted link keeps its row with an empty url (see the DELETE route), so every lookup skips those.
 // ponytail: Cache API is per data center, so after a delete other data centers can serve the old
 // target for up to this long. Lower it, or move to KV, if that matters.
 const CACHE_SECONDS = 300;
@@ -55,7 +56,7 @@ const cacheKey = (c: Ctx, slug: string) => new Request(new URL(`/__link/${slug}`
  * operator's ADMIN_TOKEN (for takedowns). Returns the link or an error response.
  */
 async function authorize(c: Ctx, slug: string): Promise<Link | Response> {
-  const link = await c.env.DB.prepare('SELECT * FROM links WHERE slug = ?').bind(slug).first<Link>();
+  const link = await c.env.DB.prepare("SELECT * FROM links WHERE slug = ? AND url <> ''").bind(slug).first<Link>();
   if (!link) return c.json({ error: 'Short link not found' }, 404);
   const token = c.req.header('Authorization')?.replace(/^Bearer\s+/i, '') ?? '';
   const admin = c.env.ADMIN_TOKEN ?? '';
@@ -67,7 +68,7 @@ async function authorize(c: Ctx, slug: string): Promise<Link | Response> {
 
 app.get('/api/health', async (c) => {
   await c.env.DB.prepare('SELECT 1').first();
-  return c.json({ status: 'ok' });
+  return c.json({ status: 'ok', commit: c.env.COMMIT }); // the deploy job checks that this commit is live
 });
 
 app.post('/api/links', zValidator('json', createBody, (result, c) => {
@@ -81,7 +82,7 @@ app.post('/api/links', zValidator('json', createBody, (result, c) => {
   // otherwise end up in the Location header, and turns Unicode hostnames into punycode.
   const target = new URL(c.req.valid('json').url);
   const url = target.href;
-  const problem = targetProblem(target, new URL(origin).host);
+  const problem = targetProblem(target, new URL(origin).hostname);
   if (problem) return c.json({ error: problem }, 400);
   if (url.length > 2048) return c.json({ error: 'URL is too long' }, 400);
   if (customSlug && RESERVED.has(customSlug.toLowerCase())) return c.json({ error: 'That slug is reserved' }, 400);
@@ -92,21 +93,24 @@ app.post('/api/links', zValidator('json', createBody, (result, c) => {
 
   // Every attempt that gets this far counts, whatever happens next (flagged URL, taken slug,
   // Safe Browsing error), so neither bad submissions nor deleting links frees budget.
-  // ponytail: count-then-insert, so a burst of parallel requests can overshoot by a few.
-  // Fine for abuse control; use a Durable Object counter if it ever needs to be exact.
+  // Counting and inserting in one statement keeps the limit exact: D1 runs writes one at a time, so
+  // requests sent at the same moment can't all see the same count. A refused one writes nothing.
   const creator = await sha256(`${c.env.IP_SALT}:${rateLimitKey(c.req.header('CF-Connecting-IP') ?? 'unknown')}`);
   const limit = Number(c.env.CREATE_LIMIT_PER_HOUR) || DEFAULT_CREATE_LIMIT; // a missing var must not disable the limit
-  const recent = await c.env.DB
-    .prepare('SELECT COUNT(*) AS n, MIN(ts) AS oldest FROM create_attempts WHERE creator_hash = ? AND ts > ?')
-    .bind(creator, now - HOUR)
-    .first<{ n: number; oldest: number | null }>();
-  if (recent && recent.n >= limit) {
-    const retryAfter = Math.max(1, Math.ceil(((recent.oldest ?? now) + HOUR - now) / 1000));
+  const attempt = await c.env.DB
+    .prepare(`INSERT INTO create_attempts (creator_hash, ts) SELECT ?1, ?2
+              WHERE (SELECT COUNT(*) FROM create_attempts WHERE creator_hash = ?1 AND ts > ?3) < ?4`)
+    .bind(creator, now, now - HOUR, limit)
+    .run();
+  if (attempt.meta.changes === 0) {
+    const oldest = await c.env.DB
+      .prepare('SELECT MIN(ts) AS oldest FROM create_attempts WHERE creator_hash = ? AND ts > ?')
+      .bind(creator, now - HOUR)
+      .first<number>('oldest');
+    const retryAfter = Math.max(1, Math.ceil(((oldest ?? now) + HOUR - now) / 1000));
     c.header('Retry-After', String(retryAfter));
     return c.json({ error: `Rate limit reached: ${limit} links per hour. Try again in ${Math.ceil(retryAfter / 60)} min.` }, 429);
   }
-  // Only allowed attempts are written, so a blocked client hammering us costs reads, not writes.
-  await c.env.DB.prepare('INSERT INTO create_attempts (creator_hash, ts) VALUES (?, ?)').bind(creator, now).run();
 
   // After the rate limit, so abusers can't spend our Safe Browsing quota.
   if (c.env.URL_SCREENING !== 'off') {
@@ -124,6 +128,9 @@ app.post('/api/links', zValidator('json', createBody, (result, c) => {
     if (flagged) return c.json({ error: 'This URL is flagged as unsafe by Google Safe Browsing' }, 400);
   }
 
+  // Again, because the screening above can take seconds.
+  if (expires !== null && expires <= Date.now()) return c.json({ error: 'expiresAt must be in the future' }, 400);
+
   const token = randomToken();
   const tokenHash = await sha256(token);
   const insert = c.env.DB.prepare(
@@ -132,7 +139,8 @@ app.post('/api/links', zValidator('json', createBody, (result, c) => {
   );
 
   // Random slugs: 3 tries at 7 chars, then 8. The case-insensitive unique index leaves 36^7
-  // (~78 billion) usable codes, so at a million links a collision is ~1 in 78,000 tries.
+  // (~78 billion) usable codes. Letters are twice as likely as digits once case is ignored, so at a
+  // million links a collision is ~1 in 50,000 tries: 1 / (1e6 * (114 / 62^2)^7).
   // Growing is a safety valve, not something that happens in practice.
   const candidates = customSlug ? [customSlug] : [7, 7, 7, 8, 8].map((n) => randomSlug(n));
   let slug: string | null = null;
@@ -160,26 +168,27 @@ app.get(`/api/links/:slug{${SLUG}}`, async (c) => {
   const link = await authorize(c, c.req.param('slug'));
   if (link instanceof Response) return link;
 
-  // Every query is bounded to the last STATS_DAYS via the (link_id, ts) index, so a view costs
-  // rows read proportional to recent clicks, not to the link's whole history.
+  // One scan for everything: D1 bills rows read, and a query per breakdown read each click 11 times.
+  // Bounded to the last STATS_DAYS via the (link_id, ts) index, so old clicks cost nothing.
   // ponytail: still scans each recent click; add a daily rollup table if links get ~100k clicks a month.
+  type Group = { day: string; country: string | null; device: string | null; browser: string | null; referrer: string | null; is_bot: number; n: number };
   const days = lastDays(STATS_DAYS);
-  const since = Date.parse(days[0]!);
-  const db = c.env.DB;
-  const recentHumans = 'FROM clicks WHERE link_id = ? AND ts >= ? AND is_bot = 0';
-  // `column` is always one of the literals below, never user input.
-  const top = (column: 'country' | 'device' | 'browser' | 'referrer') =>
-    db.prepare(`SELECT ${column} AS value, COUNT(*) AS clicks ${recentHumans}
-                GROUP BY value ORDER BY clicks DESC LIMIT 10`).bind(link.id, since);
+  const { results: groups } = await c.env.DB
+    .prepare(`SELECT date(ts / 1000, 'unixepoch') AS day, country, device, browser, referrer, is_bot, COUNT(*) AS n
+              FROM clicks WHERE link_id = ? AND ts >= ? GROUP BY 1, 2, 3, 4, 5, 6`)
+    .bind(link.id, Date.parse(days[0]!))
+    .all<Group>();
+  const humans = groups.filter((g) => !g.is_bot);
+  const sum = (list: Group[]) => list.reduce((total, g) => total + g.n, 0);
+  const countBy = (column: 'day' | 'country' | 'device' | 'browser' | 'referrer') => {
+    const counts = new Map<string | null, number>();
+    for (const g of humans) counts.set(g[column], (counts.get(g[column]) ?? 0) + g.n);
+    return counts;
+  };
+  const top = (column: Parameters<typeof countBy>[0]) =>
+    [...countBy(column)].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([value, clicks]) => ({ value, clicks }));
 
-  const [totals, daily, countries, devices, browsers, referrers] = await db.batch<any>([
-    db.prepare(`SELECT COUNT(*) - COALESCE(SUM(is_bot), 0) AS clicks, COALESCE(SUM(is_bot), 0) AS bots
-                FROM clicks WHERE link_id = ? AND ts >= ?`).bind(link.id, since),
-    db.prepare(`SELECT date(ts / 1000, 'unixepoch') AS day, COUNT(*) AS clicks ${recentHumans} GROUP BY day`).bind(link.id, since),
-    top('country'), top('device'), top('browser'), top('referrer'),
-  ]);
-
-  const perDay = new Map<string, number>(daily!.results.map((r: any) => [r.day, r.clicks]));
+  const perDay = countBy('day');
   return c.json({
     slug: link.slug,
     url: link.url,
@@ -187,21 +196,28 @@ app.get(`/api/links/:slug{${SLUG}}`, async (c) => {
     expiresAt: link.expires_at ? new Date(link.expires_at).toISOString() : null,
     blocked: link.blocked === 1,
     days: STATS_DAYS, // every number below covers this window
-    clicks: totals!.results[0].clicks,
-    botClicks: totals!.results[0].bots,
+    clicks: sum(humans),
+    botClicks: sum(groups) - sum(humans),
     daily: days.map((day) => ({ day, clicks: perDay.get(day) ?? 0 })),
-    countries: countries!.results,
-    devices: devices!.results,
-    browsers: browsers!.results,
-    referrers: referrers!.results,
+    countries: top('country'),
+    devices: top('device'),
+    browsers: top('browser'),
+    referrers: top('referrer'),
   });
 });
 
 app.delete(`/api/links/:slug{${SLUG}}`, async (c) => {
   const link = await authorize(c, c.req.param('slug'));
   if (link instanceof Response) return link;
-  await c.env.DB.prepare('DELETE FROM links WHERE id = ?').bind(link.id).run();
-  await caches.default.delete(cacheKey(c, link.slug));
+  // The emptied row stays, so its slug and id are never used again. Other data centers may serve the
+  // old target for CACHE_SECONDS: a reused slug would send visitors there, and SQLite gives a removed
+  // row's id to the next link, which would then get the old link's clicks.
+  // First and on its own, so a takedown holds even if clearing a very long click history fails below.
+  await c.env.DB.prepare("UPDATE links SET url = '', token_hash = '', expires_at = ? WHERE id = ?").bind(Date.now(), link.id).run(); // expired: never rechecked
+  // Overwritten, not removed: the next visit would ask the nearest read replica, which may not have the
+  // delete yet, and cache the old target again.
+  await caches.default.put(cacheKey(c, link.slug), Response.json({ url: '' }, { headers: { 'Cache-Control': `max-age=${CACHE_SECONDS}` } }));
+  await c.env.DB.prepare('DELETE FROM clicks WHERE link_id = ?').bind(link.id).run();
   return c.body(null, 204);
 });
 
@@ -213,19 +229,20 @@ app.get(`/:slug{${SLUG}}`, async (c) => {
   const slug = c.req.param('slug');
   const key = cacheKey(c, slug);
   let link = await (await caches.default.match(key))?.json<Cached>();
+  const cacheStatus = link ? 'HIT' : 'MISS';
 
   if (!link) {
     // Nearest read replica first. Replicas lag, so a link created moments ago may be missing there:
     // only the primary (a plain DB query) can say a link does not exist. It also covers a failed
     // replica read, e.g. one that has not received a migration yet.
     const find = (db: D1Database | D1DatabaseSession) =>
-      db.prepare('SELECT id, url, expires_at, blocked FROM links WHERE slug = ?').bind(slug).first<Cached>();
+      db.prepare("SELECT id, url, expires_at, blocked FROM links WHERE slug = ? AND url <> ''").bind(slug).first<Cached>();
     link = await find(c.env.DB.withSession('first-unconstrained')).catch(() => null) ?? await find(c.env.DB) ?? undefined;
-    if (!link) return htmlPage(404, 'Link not found', 'This short link does not exist or was deleted.');
-    const ttl = Math.min(CACHE_SECONDS, link.expires_at ? Math.floor((link.expires_at - Date.now()) / 1000) : CACHE_SECONDS);
-    if (ttl > 0) c.executionCtx.waitUntil(caches.default.put(key, Response.json(link, { headers: { 'Cache-Control': `max-age=${ttl}` } })));
+    const ttl = Math.min(CACHE_SECONDS, link?.expires_at ? Math.floor((link.expires_at - Date.now()) / 1000) : CACHE_SECONDS);
+    if (link && ttl > 0) c.executionCtx.waitUntil(caches.default.put(key, Response.json(link, { headers: { 'Cache-Control': `max-age=${ttl}` } })));
   }
 
+  if (!link?.url) return htmlPage(404, 'Link not found', 'This short link does not exist or was deleted.'); // no url: deleted here, see DELETE
   if (link.expires_at && link.expires_at <= Date.now()) return htmlPage(410, 'Link expired', 'This short link has expired.');
   if (link.blocked) return htmlPage(403, 'Link blocked', 'Google Safe Browsing lists this destination as possibly unsafe, so this link is turned off.');
 
@@ -235,14 +252,17 @@ app.get(`/:slug{${SLUG}}`, async (c) => {
     const ua = parseUserAgent(c.req.header('User-Agent'));
     const cf = c.req.raw.cf as IncomingRequestCfProperties | undefined;
     c.executionCtx.waitUntil(
-      c.env.DB.prepare('INSERT INTO clicks (link_id, ts, country, device, browser, referrer, is_bot) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .bind(link.id, Date.now(), cf?.country ?? null, ua.device, ua.browser, referrerHost(c.req.header('Referer')), ua.isBot ? 1 : 0)
+      // SELECT, not VALUES: a cached link may have been deleted since, and then nothing is stored.
+      c.env.DB.prepare(`INSERT INTO clicks (link_id, ts, country, device, browser, referrer, is_bot)
+                        SELECT id, ?, ?, ?, ?, ?, ? FROM links WHERE id = ? AND url <> ''`)
+        .bind(Date.now(), cf?.country ?? null, ua.device, ua.browser, referrerHost(c.req.header('Referer')), ua.isBot ? 1 : 0, link.id)
         .run()
-        .catch((err) => console.error('click insert failed', { slug, err: String(err) })), // e.g. link deleted mid-flight
+        .catch((err) => console.error('click insert failed', { slug, err: String(err) })),
     );
   }
 
   c.header('Cache-Control', 'private, max-age=0'); // every visit should reach us and be counted
+  c.header('X-Cache', cacheStatus); // shows whether the lookup was skipped
   return c.redirect(link.url, 302);
 });
 
@@ -266,21 +286,29 @@ export async function pruneAttempts(db: D1Database, now = Date.now()) {
 }
 
 /**
- * Screens links again a day after their last check, because a safe page can turn malicious later.
+ * Screens links again about a day after their last check (23 hours, so a run never just misses them), because a safe page can turn malicious later.
  * Flagged links stop redirecting, and come back if Google clears them. If the lookup fails nothing
  * is updated, so the same links are due again next hour.
  * ponytail: 500 links (one Google request) an hour, so 12,000 a day; loop batches beyond that.
  */
 export async function recheckLinks(env: Env, now = Date.now()) {
   if (env.URL_SCREENING === 'off') return;
+  // Expired and deleted links never come back. Move them out of the way once, or every run would read
+  // past all of them, forever, to reach the links that are due.
+  await env.DB.prepare('UPDATE links SET checked_at = ?1 WHERE checked_at < ?2 AND expires_at <= ?3')
+    .bind(Number.MAX_SAFE_INTEGER, now - 23 * HOUR, now)
+    .run();
   const { results } = await env.DB
-    .prepare(`SELECT id, url FROM links WHERE checked_at < ?1 AND (expires_at IS NULL OR expires_at > ?2)
+    .prepare(`SELECT id, url FROM links WHERE checked_at < ?1 AND (expires_at IS NULL OR expires_at > ?2) AND url <> ''
               ORDER BY checked_at LIMIT 500`)
-    .bind(now - 24 * HOUR, now)
+    .bind(now - 23 * HOUR, now)
     .all<Pick<Link, 'id' | 'url'>>();
   if (results.length === 0) return;
 
-  const unsafe = new Set(await unsafeUrls(results.map((l) => l.url), env.SAFE_BROWSING_KEY));
+  const urls = new Set(results.map((l) => l.url));
+  const unsafe = new Set(await unsafeUrls([...urls], env.SAFE_BROWSING_KEY));
+  // Google repeats the URL it was sent. If it ever didn't, the link would be marked safe by mistake.
+  for (const url of unsafe) if (!urls.has(url)) throw new Error('Safe Browsing flagged an unknown URL');
   const ids = (links: typeof results) => JSON.stringify(links.map((l) => l.id)); // D1 allows only 100 bound values
   await env.DB
     .prepare(`UPDATE links SET checked_at = ?1, blocked = id IN (SELECT value FROM json_each(?2))
@@ -292,7 +320,8 @@ export async function recheckLinks(env: Env, now = Date.now()) {
 export default {
   fetch: app.fetch,
   async scheduled(_controller, env) {
-    await pruneAttempts(env.DB);
+    // One failing must not stop the other: rechecking is what turns unsafe links off.
+    await pruneAttempts(env.DB).catch((err) => console.error('prune failed', err));
     await recheckLinks(env);
   },
 } satisfies ExportedHandler<Env>;

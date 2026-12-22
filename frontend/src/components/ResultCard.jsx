@@ -3,14 +3,16 @@ import { QRCodeSVG } from 'qrcode.react'
 
 function ResultCard({ result, onReset }) {
   const [copied, setCopied] = useState(false)
+  const [copyFailed, setCopyFailed] = useState(false)
 
   const copyToClipboard = async () => {
     try {
       await navigator.clipboard.writeText(result.shortUrl)
       setCopied(true)
+      setCopyFailed(false)
       setTimeout(() => setCopied(false), 2000)
-    } catch (err) {
-      console.error('Failed to copy:', err)
+    } catch {
+      setCopyFailed(true)
     }
   }
 
@@ -61,6 +63,17 @@ function ResultCard({ result, onReset }) {
         </button>
       </div>
 
+      {copyFailed && (
+        <p role="alert" className="text-sm text-red-700">Could not copy. Select the link above and copy it yourself.</p>
+      )}
+
+      {!result.saved && (
+        <div role="alert" className="p-4 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm space-y-2">
+          <p>This browser could not save the link's private manage token. Copy it now: without it, nobody can see the stats or delete the link after this tab closes. With it, you can use the API (see the README).</p>
+          <p className="font-mono break-all select-all">{result.manageToken}</p>
+        </div>
+      )}
+
       {/* QR Code */}
       <div className="flex flex-col items-center p-6 bg-surface border border-gray-200 rounded-lg">
         <p className="text-sm text-gray-500 mb-4">Scan QR Code</p>
@@ -92,10 +105,12 @@ function ResultCard({ result, onReset }) {
             </>
           )}
         </dl>
-        <p className="mt-3 text-xs text-gray-500">
-          This browser keeps the link's private manage token, so you can see its stats under My Links.
-          Clearing site data loses it.
-        </p>
+        {result.saved && (
+          <p className="mt-3 text-xs text-gray-500">
+            This browser keeps the link's private manage token, so you can see its stats under My Links.
+            Clearing site data loses it.
+          </p>
+        )}
       </div>
 
       {/* Actions */}
