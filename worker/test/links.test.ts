@@ -470,25 +470,36 @@ describe('limits per person', () => {
     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
     SELECT (SELECT id FROM links WHERE slug = ?), ? FROM n`).bind(n, slug, Date.now()).run();
 
-  it('stops counting visits past 20 a minute, but always redirects', async () => {
+  it('stops counting a person after about 1,000 visits in an hour, but always redirects', async () => {
     const link = await createOk();
     const ip = freshIp();
-    const statuses = await Promise.all(Array.from({ length: 50 }, async () => (await call(`/${link.slug}`, {}, { ip })).status));
+    vi.spyOn(Math, 'random').mockReturnValue(0); // every visit is the 1 in 10 that adds 10
+    const visit = async (from = ip) => (await call(`/${link.slug}`, {}, { ip: from })).status;
+    const statuses = await Promise.all(Array.from({ length: 130 }, () => visit()));
     expect(new Set(statuses)).toEqual(new Set([302]));
-    const counted = await visits(link.slug);
-    expect(counted).toBeGreaterThanOrEqual(20);
-    expect(counted).toBeLessThanOrEqual(40); // 40, not 20: the test may run across two minutes
-    await call(`/${link.slug}`); // someone else
-    expect(await visits(link.slug)).toBe(counted! + 1);
+    expect(await visits(link.slug)).toBe(100);
+    await visit(freshIp()); // someone else
+    expect(await visits(link.slug)).toBe(101);
+    vi.setSystemTime(Date.now() + HOUR_MS);
+    await visit();
+    vi.useRealTimers();
+    expect(await visits(link.slug)).toBe(102);
   });
 
-  it('gives the visit limiter no IP address, and counts the visit if the limiter fails', async () => {
+  it('stores nothing about most visitors, and never their IP address', async () => {
     const link = await createOk();
-    const ip = freshIp();
-    const limit = vi.fn(async (_: { key: string }): Promise<{ success: boolean }> => { throw new Error('down'); });
-    expect((await call(`/${link.slug}`, {}, { ip, env: { VISIT_LIMIT: { limit } } })).status).toBe(302);
-    expect(limit.mock.calls[0]![0].key).toMatch(/^[0-9a-f]{64}$/);
-    expect(await visits(link.slug)).toBe(1);
+    const people = async () => (await env.DB.prepare('SELECT person FROM visit_use').all<{ person: string }>()).results.map((r) => r.person);
+    const before = (await people()).length;
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    await call(`/${link.slug}`);
+    expect(await people()).toHaveLength(before);
+    random.mockReturnValue(0);
+    await call(`/${link.slug}`);
+    const after = await people();
+    expect(after).toHaveLength(before + 1);
+    for (const person of after) expect(person).toMatch(/^[0-9a-f]{64}$/);
+    await pruneLimits(env.DB, Date.now() + 2 * HOUR_MS);
+    expect(await people()).toEqual([]);
   });
 
   it('stops one person from reading huge stats over and over, even at the same moment', async () => {

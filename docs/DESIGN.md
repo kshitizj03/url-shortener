@@ -68,18 +68,19 @@ Each link has two: the database's own integer key, which is never shown, and the
 
 ## Capacity
 
-Each visit, from a person or a bot, writes 2 rows: the click and its index entry.
+Each visit, from a person or a bot, writes 2 rows: the click and its index entry. The [visit limit](#abuse) adds
+up to 0.2 on average.
 
 | | Free plan allows | Visits it covers |
 |---|---|---|
-| Rows written | 100,000 a day | **50,000 a day** if nothing else writes (the first limit) |
+| Rows written | 100,000 a day | **about 45,000 a day** if nothing else writes (the first limit) |
 | Worker requests | 100,000 a day | 100,000 a day |
-| Rows read by redirects | 5 million a day | over 1 million a day, before caching |
-| Database size | 500 MB | about 7.5 million in total: 5 months at 50,000 a day |
+| Rows read by redirects | 5 million a day | about 1 million a day, before caching |
+| Database size | 500 MB | about 7.5 million in total: 5 months at 45,000 a day |
 
 - A click takes about 65 bytes with its index entry (measured locally with 100,000 of them).
 - The daily Safe Browsing check also writes 2 rows per link. It covers up to 12,000 links a day, which would
-  use 24,000 of the 100,000 rows and leave room for 38,000 visits.
+  use 24,000 of the 100,000 rows and leave room for about 34,000 visits.
 - Deleting a link writes 1 row per click it ever had (measured).
 - Opening a link's stats reads about 3 rows per click in the last 30 days (measured), so a link with 10,000
   recent clicks can be opened about 160 times a day in total. One query does all the counting, plus a quick
@@ -95,11 +96,13 @@ Everything shares one free daily allowance, so no single person may use it up. "
 | | Limit per person | Most they can use in a day |
 |---|---|---|
 | Creating links | 20 tries an hour, exact | 480 links |
-| Counted visits | 20 a minute in each data center, approximate | 57,600 of the 100,000 rows written |
+| Counted visits | about 1,000 an hour | 24,000 visits, about 50,000 of the 100,000 rows written |
 | Stats | 500,000 rows read, then 100,000 an hour, exact | about 3 million of the 5 million rows read |
 
-- **Visits past the limit still redirect.** They are only left out of the stats. The limiter is Cloudflare's own,
-  because counting visits in the database would cost the writes it is meant to save.
+- **Visits past the limit still redirect.** They are only left out of the stats, and write nothing.
+- **The visit limit updates its count for only 1 visit in 10, adding 10.** Updating it every time would cost half
+  as many writes again. Cloudflare's own rate limiter costs none, but it was too loose: set to 20 a minute, it
+  let 165 of 280 visits in a minute through in a live test (Cloudflare documents it as approximate).
 - **Stats are limited by rows, not requests.** One view of a busy link costs as much as thousands of views of a
   quiet one. A link with 10,000 recent clicks can be opened 17 times in a row, then about 3 times an hour.
 - **Refusing is cheap:** at most 5 rows read (tested).

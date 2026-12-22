@@ -16,6 +16,11 @@ type Ctx = Context<{ Bindings: Env }>;
 const HOUR = 3_600_000;
 const DEFAULT_CREATE_LIMIT = 20;
 const STATS_DAYS = 30;
+// Visits one person can have counted in an hour (about). Past it, links still redirect. A whole day of it is
+// 24,000 visits, or about half of the 100,000 rows the free plan can write a day. People behind one IP
+// address (an office, a campus) share it.
+// ponytail: many IP addresses at once can still use up the day; that needs Cloudflare's firewall rules.
+const VISITS_PER_HOUR = 1000;
 // Database rows one person can read through stats: 500,000 at once, then 100,000 an hour. That is about
 // 3 million in a day, of the 5 million the free plan allows for everything. See statsWait.
 const STATS_MS_PER_ROW = HOUR / 100_000;
@@ -290,15 +295,20 @@ app.get(`/:slug{${SLUG}}`, async (c) => {
     const cf = c.req.raw.cf as IncomingRequestCfProperties | undefined;
     const { id } = link;
     const record = async () => {
-      // One person can't use up the daily writes: past the limit, visits redirect but are not counted.
-      // People behind one IP (an office, a campus) share it. If the limiter fails, count the visit.
-      const { success } = await c.env.VISIT_LIMIT.limit({ key: await personHash(c) }).catch(() => ({ success: true }));
-      if (!success) return;
+      const now = Date.now();
+      const usage = [await personHash(c), Math.floor(now / HOUR), VISITS_PER_HOUR];
       // SELECT, not VALUES: a cached link may have been deleted since, and then nothing is stored.
-      await c.env.DB.prepare(`INSERT INTO clicks (link_id, ts, country, device, browser, referrer, is_bot)
-                              SELECT id, ?, ?, ?, ?, ?, ? FROM links WHERE id = ? AND url <> ''`)
-        .bind(Date.now(), cf?.country ?? null, ua.device, ua.browser, referrerHost(c.req.header('Referer')), ua.isBot ? 1 : 0, id)
-        .run();
+      const statements = [c.env.DB
+        .prepare(`INSERT INTO clicks (link_id, ts, country, device, browser, referrer, is_bot)
+                  SELECT id, ?5, ?6, ?7, ?8, ?9, ?10 FROM links WHERE id = ?4 AND url <> ''
+                  AND COALESCE((SELECT visits FROM visit_use WHERE person = ?1 AND hour = ?2), 0) < ?3`)
+        .bind(...usage, id, now, cf?.country ?? null, ua.device, ua.browser, referrerHost(c.req.header('Referer')), ua.isBot ? 1 : 0)];
+      // 1 visit in 10 counts as 10: close enough for a limit, and it costs a tenth of the writes.
+      if (Math.random() < 0.1) statements.push(c.env.DB
+        .prepare(`INSERT INTO visit_use (person, hour, visits) VALUES (?1, ?2, 10)
+                  ON CONFLICT (person, hour) DO UPDATE SET visits = visits + 10 WHERE visits < ?3`)
+        .bind(...usage));
+      await c.env.DB.batch(statements);
     };
     c.executionCtx.waitUntil(record().catch((err) => console.error('click insert failed', { slug, err: String(err) })));
   }
@@ -324,11 +334,12 @@ app.onError((err, c) => {
 
 /**
  * Deletes the salted IP hashes the limits no longer need. The cron is hourly, so they are gone within two
- * hours of creating a link or normal use of stats, and about a day after very heavy use of stats.
+ * hours of creating a link, visiting one or normal use of stats, and about a day after very heavy use of stats.
  */
 export async function pruneLimits(db: D1Database, now = Date.now()) {
   await db.prepare('DELETE FROM create_attempts WHERE ts < ?').bind(now - HOUR).run(); // uses create_attempts_time
   await db.prepare('DELETE FROM stats_use WHERE busy_until < ?').bind(now).run();
+  await db.prepare('DELETE FROM visit_use WHERE hour < ?').bind(Math.floor(now / HOUR)).run();
 }
 
 /**
