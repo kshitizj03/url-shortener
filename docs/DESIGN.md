@@ -58,8 +58,8 @@ Each link has two: the database's own integer key, which is never shown, and the
 
 - **New link:** works at once. Replicas lag, but a miss is always checked on the primary.
 - **Slugs:** a unique index on the primary decides, so two people can't claim the same one.
-- **Deleted or blocked link:** can keep redirecting for about 5 minutes from data center caches. (A delete
-  clears the cache only where the request arrived.)
+- **Deleted or blocked link:** can keep redirecting for about 5 minutes from data center caches. A delete
+  takes effect at once only in the data center that handled it, where it replaces the cached copy.
   Accepted, because the alternative is a database read on every click.
 - **Deleted slugs and IDs are never used again.** The row stays, without its target, token or clicks.
   Otherwise a cached copy of the old link could send a reused slug to its old target, or count its visits
@@ -68,7 +68,7 @@ Each link has two: the database's own integer key, which is never shown, and the
 
 ## Capacity
 
-Each visit writes 2 rows: the click and its index entry.
+Each visit, from a person or a bot, writes 2 rows: the click and its index entry.
 
 | | Free plan allows | Visits it covers |
 |---|---|---|
@@ -80,11 +80,16 @@ Each visit writes 2 rows: the click and its index entry.
 - A click takes about 65 bytes with its index entry (measured locally with 100,000 of them).
 - The daily Safe Browsing check also writes 2 rows per link. It covers up to 12,000 links a day, which would
   use 24,000 of the 100,000 rows and leave room for 38,000 visits.
+- Deleting a link writes 1 row per click it ever had (measured).
 - Opening a link's stats reads about 2 rows per click in the last 30 days (measured), so a link with 10,000
   recent clicks can be opened about 250 times a day. One query does all the counting. Six separate ones read
   11 rows per click.
 - Old clicks are never deleted, although stats only show the last 30 days. Clean-up is the first thing to add
   if the database starts to fill.
+- **Abuse:** creating links is limited per person, but visits and stats are not. About 1,600 visits to one link
+  and 1,600 stats requests would read 5 million rows, the whole daily allowance, and the site would stop until
+  the next day. The fix is the same as for storage below: daily totals per link, so stats read a few rows
+  however many clicks there are, plus a limit on requests per person.
 
 ## At 100 times that
 

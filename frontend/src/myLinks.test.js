@@ -48,3 +48,10 @@ test('when storage is full, links stay in this tab and are saved once there is r
   assert.deepEqual(loadLinks(), [b, a])
   assert.equal(allSaved(), true)
 })
+
+test('stored data that is not a list is ignored instead of breaking the page', () => {
+  for (const bad of ['{}', '123', 'null', '{oops']) {
+    localStorage.setItem('myLinks', bad)
+    assert.deepEqual(loadLinks(), [])
+  }
+})

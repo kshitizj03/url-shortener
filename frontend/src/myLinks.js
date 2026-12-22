@@ -11,7 +11,8 @@ export const allSaved = () => unsaved.length === 0
 
 export function loadLinks() {
   try {
-    return JSON.parse(localStorage.getItem(KEY)) ?? []
+    const links = JSON.parse(localStorage.getItem(KEY))
+    return Array.isArray(links) ? links : []
   } catch {
     return []
   }

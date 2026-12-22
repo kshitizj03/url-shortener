@@ -59,16 +59,17 @@ traffic the free plan can take, and what breaks first at 100 times that.
   shortener, and URLs with a login in them (`https://paypal.com@evil.example`) are refused.
 - **Safe Browsing fails closed:** if Google can't be reached, no link is created.
 - **Tokens:** 256 random bits. Only a SHA-256 hash is stored, and it is compared in constant time.
-- **Rate limit:** 20 tries per IP per hour (per /64 for IPv6). Failed tries count, and deleting links
-  doesn't win any back.
+- **Rate limit:** 20 tries per IP per hour (per /64 for IPv6), even if they arrive at the same moment.
+  Taken slugs and unsafe URLs count too, and deleting links doesn't win any back.
 - **Deleted slugs stay retired,** so nobody can take over a link that is already shared.
 - **Lookalike slugs:** two links can't differ only by upper and lower case, so nobody can claim `MY-LAUNCH`
   next to your `my-launch`.
-- **Headers and input:** strict CSP, HSTS, no framing, an 8 KB request limit, and parameterized SQL only.
+- **Headers and input:** CSP that allows only our own scripts, HSTS, no framing, an 8 KB request limit, and parameterized SQL only.
 
 Known limits: a deleted or blocked link can keep redirecting for about 5 minutes where it is still
-cached. Many requests at the same instant can slip a few past the rate limit. Tokens sit in the browser's
-`localStorage`, so clearing site data loses them.
+cached. Visits and stats requests have no limit per person, so one client could use up the free plan's daily
+allowance ([details](docs/DESIGN.md#capacity)). Tokens sit in the browser's `localStorage`, so clearing site
+data loses them.
 
 To report abuse, open an issue.
 
@@ -122,12 +123,12 @@ cd worker
 npx wrangler d1 create url-shortener        # put the printed database_id in wrangler.jsonc
 npx wrangler secret put IP_SALT             # any long random string
 npx wrangler secret put SAFE_BROWSING_KEY   # free: Google Cloud console > Safe Browsing API
-npx wrangler secret put ADMIN_TOKEN         # optional, 32+ characters: can delete any link
+npx wrangler secret put ADMIN_TOKEN         # optional, random, 32+ characters: sees and deletes any link
 npm run deploy                              # after building the frontend, as above
 ```
 
 - For deploys from GitHub, add the repo secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`, and put
-  your address in [`ci.yml`](.github/workflows/ci.yml).
+  your address in [`ci.yml`](.github/workflows/ci.yml) and [`index.html`](frontend/index.html).
 - To use read replicas, turn them on once in the Cloudflare dashboard: the D1 database's Settings > Enable
   Read Replication. Without them, all reads go to the primary.
 

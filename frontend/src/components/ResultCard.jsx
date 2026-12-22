@@ -69,7 +69,7 @@ function ResultCard({ result, onReset }) {
 
       {!result.saved && (
         <div role="alert" className="p-4 bg-red-50 border border-red-200 rounded-lg text-red-700 text-sm space-y-2">
-          <p>This browser could not save the link's private manage token. Copy it now: without it, nobody can see the stats or delete the link after this tab closes.</p>
+          <p>This browser could not save the link's private manage token. Copy it now: without it, nobody can see the stats or delete the link after this tab closes. With it, you can use the API (see the README).</p>
           <p className="font-mono break-all select-all">{result.manageToken}</p>
         </div>
       )}
