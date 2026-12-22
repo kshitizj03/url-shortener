@@ -16,7 +16,7 @@ Worker and one D1 (SQLite) database: no servers, no Redis, and it fits the free 
              ┌──────────────── one Cloudflare Worker ────────────────┐
 GET /        │ static assets (React app), served without running code │
              │                                                        │
-GET /aB3xY9z │ Cache API (5 min) ──miss──► D1 links ──► 302 redirect  │
+GET /aB3xY9z │ Cache API (5 min) ──miss──► D1 replica ► 302 redirect  │
              │                    after the response: ctx.waitUntil ──► D1 clicks
              │                                                        │
 /api/links   │ Hono + Zod: create, stats, delete                      │
@@ -25,6 +25,9 @@ GET /aB3xY9z │ Cache API (5 min) ──miss──► D1 links ──► 302 re
 
 - **Short, unguessable slugs.** 7 random base62 characters, or a custom slug. See [ID design](#id-design).
 - **The redirect never waits on analytics.** The click row is written after the 302 is sent.
+- **Reads stay close to the visitor.** Redirects come from the data center's cache, then the nearest
+  D1 read replica. Replicas lag, so only the primary database can answer "this link doesn't exist":
+  a link works the moment it's created.
 - **Bot-filtered stats.** Link previews from Slack, X, WhatsApp, Discord and scripts are counted
   separately instead of inflating clicks. Browser prefetches are declined with a 503, so only the
   real visit is redirected and counted.
@@ -73,7 +76,7 @@ The public one is the slug.
 - 8 KB body limit on the API. All SQL is parameterized. Errors are generic (HTML for browsers,
   JSON for the API).
 - Known limits: the redirect cache can serve a deleted link for up to 5 minutes in other data
-  centers. Manage tokens live in `localStorage` until accounts exist (React escaping and the CSP
+  centers (slightly longer if a lagging replica refills it). Manage tokens live in `localStorage` until accounts exist (React escaping and the CSP
   guard against XSS reading them).
 
 Report abuse by opening an issue. Flagged links are taken down with the admin token.
@@ -120,8 +123,9 @@ cd ../frontend && npm run build && cd ../worker
 npm run deploy
 ```
 
-The redirect cache uses the Workers Cache API, which only works on a custom domain. On
-`*.workers.dev` every redirect reads D1 (still within the free plan's 5M reads a day).
+Read replicas are a database setting, not part of the deploy: turn them on once in the Cloudflare
+dashboard under the D1 database's Settings > Enable Read Replication. Without it, everything still
+works and reads go to the primary.
 
 ## What changed from V1
 

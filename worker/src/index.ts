@@ -16,8 +16,8 @@ const HOUR = 3_600_000;
 const DEFAULT_CREATE_LIMIT = 20;
 const STATS_DAYS = 30;
 const SLUG = '[A-Za-z0-9_-]{3,32}';
-// ponytail: Cache API is per data center and a no-op on *.workers.dev, so after a delete other
-// data centers can serve the old target for up to this long. Lower it, or move to KV, if that matters.
+// ponytail: Cache API is per data center, so after a delete other data centers can serve the old
+// target for up to this long. Lower it, or move to KV, if that matters.
 const CACHE_SECONDS = 300;
 
 const app = new Hono<{ Bindings: Env }>();
@@ -213,7 +213,11 @@ app.get(`/:slug{${SLUG}}`, async (c) => {
   let link = await (await caches.default.match(key))?.json<Cached>();
 
   if (!link) {
-    link = await c.env.DB.prepare('SELECT id, url, expires_at FROM links WHERE slug = ?').bind(slug).first<Cached>() ?? undefined;
+    // Nearest read replica first. Replicas lag, so a link created moments ago may be missing there:
+    // only the primary (a plain DB query) can say a link does not exist.
+    const find = (db: D1Database | D1DatabaseSession) =>
+      db.prepare('SELECT id, url, expires_at FROM links WHERE slug = ?').bind(slug).first<Cached>();
+    link = await find(c.env.DB.withSession('first-unconstrained')) ?? await find(c.env.DB) ?? undefined;
     if (!link) return htmlPage(404, 'Link not found', 'This short link does not exist or was deleted.');
     const ttl = Math.min(CACHE_SECONDS, link.expires_at ? Math.floor((link.expires_at - Date.now()) / 1000) : CACHE_SECONDS);
     if (ttl > 0) c.executionCtx.waitUntil(caches.default.put(key, Response.json(link, { headers: { 'Cache-Control': `max-age=${ttl}` } })));
