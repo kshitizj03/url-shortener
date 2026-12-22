@@ -29,7 +29,7 @@ function ResultCard({ result, onReset }) {
             href={result.shortUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-xl font-mono text-blue-600 hover:underline break-all"
+            className="text-xl font-mono text-link hover:underline break-all"
           >
             {result.shortUrl}
           </a>
@@ -62,7 +62,7 @@ function ResultCard({ result, onReset }) {
       </div>
 
       {/* QR Code */}
-      <div className="flex flex-col items-center p-6 bg-white border border-gray-200 rounded-lg">
+      <div className="flex flex-col items-center p-6 bg-surface border border-gray-200 rounded-lg">
         <p className="text-sm text-gray-500 mb-4">Scan QR Code</p>
         <QRCodeSVG 
           value={result.shortUrl} 

@@ -34,7 +34,7 @@ function App() {
 
   return (
     <div className="min-h-screen bg-linear-to-br from-blue-50 to-indigo-100">
-      <header className="bg-white shadow-xs">
+      <header className="bg-surface shadow-xs">
         <div className="max-w-4xl mx-auto px-4 py-6">
           <h1 className="text-3xl font-bold text-gray-900">URL Shortener</h1>
           <p className="mt-1 text-gray-600">Short links with bot-filtered, privacy-friendly analytics</p>
@@ -42,7 +42,7 @@ function App() {
       </header>
 
       <main className="max-w-4xl mx-auto px-4 py-8 space-y-8">
-        <section className="bg-white rounded-xl shadow-lg p-6">
+        <section className="bg-surface rounded-xl shadow-lg p-6">
           <h2 className="text-xl font-semibold text-gray-800 mb-4">Create Short URL</h2>
           {!result ? (
             <ShortenForm onSubmit={handleShorten} loading={loading} error={error} />
@@ -51,7 +51,7 @@ function App() {
           )}
         </section>
 
-        <section className="bg-white rounded-xl shadow-lg p-6">
+        <section className="bg-surface rounded-xl shadow-lg p-6">
           <h2 className="text-xl font-semibold text-gray-800 mb-4">My Links</h2>
           <AnalyticsDashboard
             links={links}
@@ -60,7 +60,7 @@ function App() {
         </section>
       </main>
 
-      <footer className="max-w-4xl mx-auto px-4 py-6 text-center text-gray-500 text-sm">
+      <footer className="max-w-4xl mx-auto px-4 py-6 text-center text-gray-600 text-sm">
         <p>Runs on one Cloudflare Worker with D1. No IP addresses are stored.</p>
       </footer>
     </div>
