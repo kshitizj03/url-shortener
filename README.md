@@ -16,7 +16,7 @@ on the front. Vitest and GitHub Actions to test and deploy.
 
 - **Shortens links** to 7 random characters or a custom slug, with an optional expiry date and a QR code.
 - **Counts people, not bots.** Crawlers, scripts and link previews (Slack, WhatsApp, X, Discord) are
-  counted separately.
+  counted separately, judged by what they call themselves (the user agent).
 - **Shows the last 30 days:** clicks per day, countries, referrers, devices and browsers.
 - **Turns off unsafe links.** Google Safe Browsing checks every link when it is created, then again every
   day. A link that turns unsafe stops redirecting until Google clears it.
@@ -43,7 +43,7 @@ Primary D1 database ─ found ─► 302 redirect, then save the click
 404 page
 ```
 
-- **Nobody waits for analytics.** The click is saved after the redirect is sent.
+- **Nobody waits for analytics.** The redirect is sent without waiting for the click to be saved.
 - **New links work at once.** Replicas lag behind, so only the primary database can say that a link doesn't
   exist.
 - **Replicas made first visits faster:** a median of 259 ms instead of 359 ms, in a small test from India.
@@ -61,6 +61,7 @@ traffic the free plan can take, and what breaks first at 100 times that.
 - **Tokens:** 256 random bits. Only a SHA-256 hash is stored, and it is compared in constant time.
 - **Rate limit:** 20 tries per IP per hour (per /64 for IPv6). Failed tries count, and deleting links
   doesn't win any back.
+- **Deleted slugs stay retired,** so nobody can take over a link that is already shared.
 - **Lookalike slugs:** two links can't differ only by upper and lower case, so nobody can claim `MY-LAUNCH`
   next to your `my-launch`.
 - **Headers and input:** strict CSP, HSTS, no framing, an 8 KB request limit, and parameterized SQL only.
@@ -83,9 +84,9 @@ curl -X POST https://url-shortener.kshitizj.workers.dev/api/links \
 |---|---|---|
 | `POST /api/links` | no | `201` with `slug`, `shortUrl`, `url`, `createdAt`, `expiresAt` and `manageToken`. Send `url`, plus `slug` and `expiresAt` (ISO date) if you want them |
 | `GET /api/links/:slug` | yes | `200` with the last 30 days of stats |
-| `DELETE /api/links/:slug` | yes | `204`. Deletes the link and its clicks |
+| `DELETE /api/links/:slug` | yes | `204`. Deletes the target, the token and the clicks. The slug is never used again |
 | `GET /:slug` | no | `302` to the target. Otherwise a page: `404` not found, `410` expired, `403` turned off as unsafe |
-| `GET /api/health` | no | `200` if the database answers |
+| `GET /api/health` | no | `200` if the database answers, with the commit that is live |
 
 Send the token as `Authorization: Bearer <manageToken>`. API errors are JSON, `{ "error": "..." }`:
 `400` invalid input, `401` wrong token, `404` no such link, `409` slug taken, `413` body too large, `429` rate limit
@@ -93,7 +94,7 @@ Send the token as `Authorization: Bearer <manageToken>`. API errors are JSON, `{
 
 ## Run it locally
 
-You need Node.js 22 or later. No Cloudflare account or API key.
+You need Node.js 22.19 or later. No Cloudflare account or API key.
 
 ```bash
 cd frontend

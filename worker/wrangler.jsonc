@@ -16,7 +16,9 @@
   ],
   "vars": {
     // Create attempts allowed per IP per hour, successful or not.
-    "CREATE_LIMIT_PER_HOUR": "20"
+    "CREATE_LIMIT_PER_HOUR": "20",
+    // Shown by /api/health. The deploy job sets it to the commit being deployed.
+    "COMMIT": "dev"
   },
   // Hourly: delete old rate-limit rows (pruneAttempts) and screen links again that were last
   // checked over a day ago (recheckLinks).

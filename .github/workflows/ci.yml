@@ -75,20 +75,20 @@ jobs:
         run: npx wrangler d1 migrations apply DB --remote
       - name: Deploy Worker
         working-directory: worker
-        run: npx wrangler deploy
-      # Fails the job (red X on the commit) if the live site is down or still serving the old
-      # frontend. Roll back with `npx wrangler rollback` from worker/.
+        run: npx wrangler deploy --var COMMIT:${{ github.sha }}
+      # Fails the job (red X on the commit) if the live site is down or still runs another commit's
+      # Worker or frontend. Roll back with `npx wrangler rollback` from worker/.
       - name: Smoke test the live site
         run: |
           expected=$(grep -o 'assets/index-[A-Za-z0-9_-]*\.js' frontend/dist/index.html)
           for attempt in 1 2 3 4 5 6; do
-            health=$(curl -s -o /dev/null -w '%{http_code}' "$SITE_URL/api/health" || true)
+            commit=$(curl -s "$SITE_URL/api/health" | grep -o "$GITHUB_SHA" || true) # empty if D1 is down
             served=$(curl -s "$SITE_URL/" | grep -o 'assets/index-[A-Za-z0-9_-]*\.js' || true)
-            if [ "$health" = 200 ] && [ "$served" = "$expected" ]; then
-              echo "Live: /api/health 200, serving $served"
+            if [ "$commit" = "$GITHUB_SHA" ] && [ "$served" = "$expected" ]; then
+              echo "Live: Worker $commit, serving $served"
               exit 0
             fi
-            echo "Attempt $attempt: health=$health served=${served:-none} expected=$expected"
+            echo "Attempt $attempt: worker=${commit:-old or down} served=${served:-none} expected=$expected"
             sleep 10
           done
           echo "::error::Deployed site failed its smoke test. Roll back with: cd worker && npx wrangler rollback"

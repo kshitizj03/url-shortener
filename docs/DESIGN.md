@@ -6,16 +6,16 @@ the [README](../README.md).
 ## Requirements
 
 - Create a short link (random or custom slug, optional expiry) and redirect visitors to its target.
-- Show the creator, and only the creator, how many people clicked. Bots don't count.
+- Show how often people clicked, only to whoever holds the link's token (or the operator's). Bots don't count.
 - Redirects matter most: they must be fast, and must work even if analytics fails.
 - Run on a free plan with nothing to maintain.
 
 ## The redirect path
 
-1. **Cache** in the visitor's data center, for 5 minutes. A hit needs no database.
+1. **Cache** in the visitor's data center, for 5 minutes. A hit skips the database lookup.
 2. **Nearest D1 read replica** on a cache miss.
 3. **Primary database** only if the replica doesn't have the link, before answering 404.
-4. Send the `302`, then record the click.
+4. Send the `302` without waiting for the click to be saved.
 
 Measured on the live site on 2026-12-22, from India through Cloudflare's Marseille data center, with
 the primary database in Asia-Pacific. Times are medians, including the visitor's own network
@@ -35,8 +35,8 @@ It is a small sample: 2 of the 8 first visits with replicas were still slow (374
 | Decision | Why | What it costs |
 |---|---|---|
 | `302`, not `301` | Browsers remember a `301`, so repeat clicks would skip us: no count, and no way to turn a link off | Every click is a request |
-| Random slugs, not sequential IDs | Sequential codes let anyone list every link | A collision check on insert. With 1M links, about 1 insert in 78,000 retries |
-| Record clicks after the response | A slow or failed write can't delay a redirect | A click can be lost if the write fails. Fine for analytics, not for billing |
+| Random slugs, not sequential IDs | Sequential codes let anyone list every link | A collision check on insert. With 1M links, about 1 insert in 50,000 retries |
+| Never wait for the click to be saved | A slow or failed write can't delay a redirect | A click can be lost if the write fails. Fine for analytics, not for billing |
 | One SQL database | Uniqueness, stats and rate limits are plain SQL, with nothing to keep in sync | One database handles writes one at a time |
 | Refuse new links if Safe Browsing is down | An unscreened link can hurt people; a failed create can be retried | Creating links depends on Google. Redirects don't |
 
@@ -49,8 +49,10 @@ Each link has two: the database's own integer key, which is never shown, and the
 - **No two slugs may differ only by case.** A second unique index on `lower(slug)` refuses `MY-LAUNCH` when
   `my-launch` exists. Visiting a link with the wrong case is a 404, never someone else's link. The database
   enforces it, so there is no gap between checking and inserting.
-- **Room:** 62^7 is about 3.5 trillion codes, and the case rule leaves 36^7, about 78 billion. After 3
-  collisions in a row the slug grows to 8 characters, so creating a link doesn't start failing as it fills up.
+- **Room:** 62^7 is about 3.5 trillion codes, and the case rule leaves 36^7, about 78 billion. They aren't
+  equally likely (ignoring case, a letter comes up twice as often as a digit), hence the 1 in 50,000 above.
+  After 3 collisions in a row the slug grows to 8 characters, so creating a link doesn't start failing as it
+  fills up.
 
 ## Consistency
 
@@ -59,6 +61,9 @@ Each link has two: the database's own integer key, which is never shown, and the
 - **Deleted or blocked link:** can keep redirecting for about 5 minutes from data center caches. (A delete
   clears the cache only where the request arrived.)
   Accepted, because the alternative is a database read on every click.
+- **Deleted slugs and IDs are never used again.** The row stays, without its target, token or clicks.
+  Otherwise a cached copy of the old link could send a reused slug to its old target, or count its visits
+  for a newer link, because SQLite gives a removed row's ID to the next one.
 - **Expired link:** stops on time. The expiry is stored in the cached copy and checked on every visit.
 
 ## Capacity
@@ -67,14 +72,17 @@ Each visit writes 2 rows: the click and its index entry.
 
 | | Free plan allows | Visits it covers |
 |---|---|---|
-| Rows written | 100,000 a day | **50,000 a day** (the first limit) |
+| Rows written | 100,000 a day | **50,000 a day** if nothing else writes (the first limit) |
 | Worker requests | 100,000 a day | 100,000 a day |
-| Rows read by redirects | 5 million a day | over 2 million a day, before caching |
+| Rows read by redirects | 5 million a day | over 1 million a day, before caching |
 | Database size | 500 MB | about 7.5 million in total: 5 months at 50,000 a day |
 
 - A click takes about 65 bytes with its index entry (measured locally with 100,000 of them).
 - The daily Safe Browsing check also writes 2 rows per link. It covers up to 12,000 links a day, which would
-  use 24,000 of the 100,000 rows.
+  use 24,000 of the 100,000 rows and leave room for 38,000 visits.
+- Opening a link's stats reads about 2 rows per click in the last 30 days (measured), so a link with 10,000
+  recent clicks can be opened about 250 times a day. One query does all the counting. Six separate ones read
+  11 rows per click.
 - Old clicks are never deleted, although stats only show the last 30 days. Clean-up is the first thing to add
   if the database starts to fill.
 
