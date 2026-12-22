@@ -262,6 +262,23 @@ describe('redirect', () => {
     expect((await call(`/${link.slug}`)).headers.get('Location')).toBe('https://example.com/a/long/path?x=1');
   });
 
+  it('looks links up on a read replica, not the primary database', async () => {
+    const link = await createOk();
+    const primary = { prepare(sql: string) {
+      if (sql.startsWith('SELECT')) throw new Error('read went to the primary');
+      return env.DB.prepare(sql); // click inserts still belong there
+    } };
+    const db = { ...primary, withSession: () => env.DB } as unknown as D1Database;
+    expect((await call(`/${link.slug}`, {}, { env: { DB: db } })).status).toBe(302);
+  });
+
+  it('checks the primary when a replica has not received a new link yet', async () => {
+    const link = await createOk();
+    const laggingReplica = { prepare: () => ({ bind: () => ({ first: async () => null }) }) };
+    const db = { prepare: (sql: string) => env.DB.prepare(sql), withSession: () => laggingReplica } as unknown as D1Database;
+    expect((await call(`/${link.slug}`, {}, { env: { DB: db } })).status).toBe(302);
+  });
+
   it('404s with an HTML page for unknown slugs', async () => {
     const res = await call('/nope1234');
     expect(res.status).toBe(404);
